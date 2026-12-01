@@ -254,6 +254,36 @@ class QuarantineTest(ForkAssembleTest):
         with self.assertRaises(quarantine.AssemblyError):
             quarantine.sync_action(repo, "origin/feat/a", "origin/feat/b")
 
+    def test_fast_forward_across_workflow_files_is_named_not_attempted(self) -> None:
+        repo = self.clone("workflow-ff")
+        base = git(repo, "rev-parse", "HEAD")
+        plain = git(repo, "rev-parse", "origin/feat/a")
+        git(self.seed, "switch", "-q", "-c", "ci")
+        commit(self.seed, {".github/workflows/ci.yml": "name: ci\n"}, "touch ci")
+        git(self.seed, "push", "-q", str(self.origin), "ci")
+        git(repo, "fetch", "-q", "origin", "ci")
+        changed = quarantine.workflow_changes(repo, base, "origin/ci")
+        self.assertEqual(changed, [".github/workflows/ci.yml"])
+        self.assertEqual(quarantine.workflow_changes(repo, base, plain), [])
+
+        def answer(*args: str) -> str:
+            if args[1].endswith("/git/ref/heads/main"):
+                return base
+            return "upstream/repo"
+
+        with (
+            patch.object(quarantine, "gh", side_effect=answer),
+            patch.object(
+                quarantine,
+                "observe_upstream",
+                return_value=("origin/ci", quarantine.upstream_graph(repo, ["origin/ci"])),
+            ),
+            patch.object(quarantine, "eligible_commit", return_value="origin/ci"),
+        ):
+            with self.assertRaises(quarantine.AssemblyError) as raised:
+                quarantine.sync(repo, "o/fork", "main")
+        self.assertIn(".github/workflows/ci.yml", str(raised.exception))
+
     def test_carry_cannot_import_quarantined_upstream(self) -> None:
         repo = self.clone("carry-age")
         base = git(repo, "rev-parse", "HEAD")

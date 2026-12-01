@@ -87,6 +87,24 @@ def sync_action(repo: Path, current: str, eligible: str) -> str:
     )
 
 
+WORKFLOW_DIR = ".github/workflows/"
+
+
+def workflow_changes(repo: Path, current: str, eligible: str) -> list[str]:
+    """Workflow files the fast-forward would change.
+
+    GitHub refuses a GITHUB_TOKEN ref update that touches them (403 "Resource not
+    accessible by integration"), so the sync names them instead of failing opaquely.
+    """
+    return [
+        path
+        for path in out(
+            repo, "diff", "--name-only", f"{current}...{eligible}", "--", WORKFLOW_DIR
+        ).splitlines()
+        if path
+    ]
+
+
 def observe_upstream(repo: Path, upstream: str) -> tuple[str, dict[str, int]]:
     branch = gh("api", f"repos/{upstream}", "--jq", ".default_branch")
     git(
@@ -152,6 +170,13 @@ def sync(repo: Path, github_repo: str, mirror: str) -> dict:
         raise AssemblyError("mirror diverged from upstream; refusing sync and assembly")
     action = sync_action(repo, current, eligible)
     if action == "fast_forward":
+        workflows = workflow_changes(repo, current, eligible)
+        if workflows:
+            raise AssemblyError(
+                f"mirror fast-forward {current}..{eligible} changes {', '.join(workflows)}; "
+                "the job token cannot update workflow files. Press Sync fork on the mirror once, "
+                "then re-run this workflow"
+            )
         gh(
             "api",
             "--method",
