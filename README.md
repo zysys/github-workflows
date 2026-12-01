@@ -6,6 +6,12 @@ maximum committer timestamp across their complete ancestry. Sync only
 fast-forwards to the newest eligible first-parent commit; it never resets an
 already-ahead mirror. Diverged mirrors and failed syncs stop the workflow.
 
+Sync always attempts a non-force ref update with the caller's token. If GitHub
+returns HTTP 403 and the range changes `.github/workflows/`, the error names the
+files and eligible SHA. Retry `fork sync` with an existing identity authorized to
+write workflow files. Keep the eligible SHA and fast-forward-only rules; syncing
+the unquarantined upstream tip is not the remedy. Other API failures stay intact.
+
 Assembly selects the eligible upstream base independently of an already-ahead
 mirror, without moving that mirror. Every carried branch is checked against
 all fetched upstream branch ancestry: importing quarantined upstream commits
