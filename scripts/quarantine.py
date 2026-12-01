@@ -170,23 +170,29 @@ def sync(repo: Path, github_repo: str, mirror: str) -> dict:
         raise AssemblyError("mirror diverged from upstream; refusing sync and assembly")
     action = sync_action(repo, current, eligible)
     if action == "fast_forward":
-        workflows = workflow_changes(repo, current, eligible)
-        if workflows:
-            raise AssemblyError(
-                f"mirror fast-forward {current}..{eligible} changes {', '.join(workflows)}; "
-                "the job token cannot update workflow files. Press Sync fork on the mirror once, "
-                "then re-run this workflow"
+        try:
+            gh(
+                "api",
+                "--method",
+                "PATCH",
+                f"repos/{github_repo}/git/refs/heads/{mirror}",
+                "-f",
+                f"sha={eligible}",
+                "-F",
+                "force=false",
             )
-        gh(
-            "api",
-            "--method",
-            "PATCH",
-            f"repos/{github_repo}/git/refs/heads/{mirror}",
-            "-f",
-            f"sha={eligible}",
-            "-F",
-            "force=false",
-        )
+        except AssemblyError as exc:
+            if "HTTP 403" not in str(exc):
+                raise
+            workflows = workflow_changes(repo, current, eligible)
+            if not workflows:
+                raise
+            raise AssemblyError(
+                f"{exc}; mirror fast-forward {current}..{eligible} changes "
+                f"{', '.join(workflows)}. The token may lack workflow-file write permission; "
+                "run fork sync with an authorized identity, then re-run this workflow. "
+                "Keep the eligible SHA and fast-forward-only policy"
+            ) from exc
     return {
         "action": action,
         "base": eligible,

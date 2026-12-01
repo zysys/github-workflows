@@ -254,35 +254,73 @@ class QuarantineTest(ForkAssembleTest):
         with self.assertRaises(quarantine.AssemblyError):
             quarantine.sync_action(repo, "origin/feat/a", "origin/feat/b")
 
-    def test_fast_forward_across_workflow_files_is_named_not_attempted(self) -> None:
+    def test_workflow_fast_forward_uses_token_and_diagnoses_only_403(self) -> None:
         repo = self.clone("workflow-ff")
         base = git(repo, "rev-parse", "HEAD")
-        plain = git(repo, "rev-parse", "origin/feat/a")
         git(self.seed, "switch", "-q", "-c", "ci")
         commit(self.seed, {".github/workflows/ci.yml": "name: ci\n"}, "touch ci")
         git(self.seed, "push", "-q", str(self.origin), "ci")
         git(repo, "fetch", "-q", "origin", "ci")
-        changed = quarantine.workflow_changes(repo, base, "origin/ci")
-        self.assertEqual(changed, [".github/workflows/ci.yml"])
-        self.assertEqual(quarantine.workflow_changes(repo, base, plain), [])
+        eligible = git(repo, "rev-parse", "origin/ci")
+        graph = quarantine.upstream_graph(repo, [eligible])
+        ref = f"refs/heads/main"
+        failures = (None, "HTTP 403: Resource not accessible by integration", "HTTP 500")
+        for failure in failures:
+            with self.subTest(failure=failure):
+                git(self.origin, "update-ref", ref, base)
+
+                def answer(*args: str) -> str:
+                    if args[:3] == ("api", "--method", "PATCH"):
+                        if failure:
+                            raise quarantine.AssemblyError(failure)
+                        sha = args[args.index("-f") + 1].removeprefix("sha=")
+                        if "force=false" not in args:
+                            self.fail("sync must not force-update the mirror")
+                        git(self.origin, "update-ref", ref, sha, base)
+                        return ""
+                    if args[1].endswith("/git/ref/heads/main"):
+                        return base
+                    return "upstream/repo"
+
+                with (
+                    patch.object(quarantine, "gh", side_effect=answer),
+                    patch.object(quarantine, "observe_upstream", return_value=(eligible, graph)),
+                    patch.object(quarantine, "eligible_commit", return_value=eligible),
+                ):
+                    if failure:
+                        with self.assertRaises(quarantine.AssemblyError) as raised:
+                            quarantine.sync(repo, "o/fork", "main")
+                        if "403" in failure:
+                            self.assertIn(".github/workflows/ci.yml", str(raised.exception))
+                            self.assertIn(eligible, str(raised.exception))
+                        else:
+                            self.assertEqual(str(raised.exception), failure)
+                        self.assertEqual(git(self.origin, "rev-parse", ref), base)
+                    else:
+                        result = quarantine.sync(repo, "o/fork", "main")
+                        self.assertEqual(result["action"], "fast_forward")
+                        self.assertEqual(git(self.origin, "rev-parse", ref), eligible)
+
+    def test_plain_fast_forward_403_is_not_misreported_as_workflow_permission(self) -> None:
+        repo = self.clone("plain-denied")
+        base = git(repo, "rev-parse", "HEAD")
+        eligible = git(repo, "rev-parse", "origin/feat/a")
 
         def answer(*args: str) -> str:
+            if args[:3] == ("api", "--method", "PATCH"):
+                raise quarantine.AssemblyError("HTTP 403: policy blocked")
             if args[1].endswith("/git/ref/heads/main"):
                 return base
             return "upstream/repo"
 
         with (
             patch.object(quarantine, "gh", side_effect=answer),
-            patch.object(
-                quarantine,
-                "observe_upstream",
-                return_value=("origin/ci", quarantine.upstream_graph(repo, ["origin/ci"])),
-            ),
-            patch.object(quarantine, "eligible_commit", return_value="origin/ci"),
+            patch.object(quarantine, "observe_upstream", return_value=(eligible, {})),
+            patch.object(quarantine, "eligible_commit", return_value=eligible),
         ):
             with self.assertRaises(quarantine.AssemblyError) as raised:
                 quarantine.sync(repo, "o/fork", "main")
-        self.assertIn(".github/workflows/ci.yml", str(raised.exception))
+        self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
 
     def test_carry_cannot_import_quarantined_upstream(self) -> None:
         repo = self.clone("carry-age")
