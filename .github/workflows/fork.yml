@@ -113,6 +113,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    outputs:
+      deferred: ${{ steps.deferred.outputs.deferred }}
     env:
       # Non-secret App id (an organization variable). With it set, the App key below mints a
       # short-lived installation token; otherwise only the optional `FORK_SYNC_TOKEN` is used.
@@ -144,11 +146,24 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           MIRROR: ${{ inputs.mirror }}
-        run: python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR"
+          FORK_DEFER_WORKFLOW_CROSSING: "1"
+        run: |
+          set -euo pipefail
+          python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" \
+            | tee sync-result.json
+      - name: Record a deferred workflow-crossing fast-forward
+        id: deferred
+        run: |
+          if jq -e '.action == "deferred"' sync-result.json > /dev/null; then
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deferred=false" >> "$GITHUB_OUTPUT"
+          fi
 
   plan:
     name: Merge
     needs: sync
+    if: needs.sync.outputs.deferred != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     permissions:
