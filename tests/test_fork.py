@@ -301,6 +301,39 @@ class QuarantineTest(ForkAssembleTest):
                         self.assertEqual(result["action"], "fast_forward")
                         self.assertEqual(git(self.origin, "rev-parse", ref), eligible)
 
+    def test_workflow_crossing_403_defers_when_the_run_allows_it(self) -> None:
+        repo = self.clone("workflow-defer")
+        base = git(repo, "rev-parse", "HEAD")
+        git(self.seed, "switch", "-q", "-c", "ci")
+        commit(self.seed, {".github/workflows/ci.yml": "name: ci\n"}, "touch ci")
+        git(self.seed, "push", "-q", str(self.origin), "ci")
+        git(repo, "fetch", "-q", "origin", "ci")
+        eligible = git(repo, "rev-parse", "origin/ci")
+        graph = quarantine.upstream_graph(repo, [eligible])
+        ref = "refs/heads/main"
+        git(self.origin, "update-ref", ref, base)
+
+        def answer(*args: str) -> str:
+            if args[:3] == ("api", "--method", "PATCH"):
+                raise quarantine.AssemblyError(
+                    "HTTP 403: Resource not accessible by integration"
+                )
+            if args[1].endswith("/git/ref/heads/main"):
+                return base
+            return "upstream/repo"
+
+        with (
+            patch.dict(os.environ, {"FORK_DEFER_WORKFLOW_CROSSING": "1"}),
+            patch.object(quarantine, "gh", side_effect=answer),
+            patch.object(quarantine, "observe_upstream", return_value=(eligible, graph)),
+            patch.object(quarantine, "eligible_commit", return_value=eligible),
+        ):
+            result = quarantine.sync(repo, "o/fork", "main")
+        self.assertEqual(result["action"], "deferred")
+        self.assertEqual(result["workflows"], [".github/workflows/ci.yml"])
+        self.assertEqual(result["base"], eligible)
+        self.assertEqual(git(self.origin, "rev-parse", ref), base)
+
     def test_plain_fast_forward_403_is_not_misreported_as_workflow_permission(self) -> None:
         repo = self.clone("plain-denied")
         base = git(repo, "rev-parse", "HEAD")
