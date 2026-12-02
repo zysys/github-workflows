@@ -91,6 +91,13 @@ on:
       skip:
         description: "`true` when the latest release already ships this merge."
         value: ${{ jobs.plan.outputs.skip }}
+    secrets:
+      FORK_SYNC_TOKEN:
+        description: >-
+          A credential able to write workflow files (Contents: write and Workflows: write): an App
+          installation token, or a fine-grained PAT. Without it the sync job uses `github.token`,
+          which cannot update a ref whose commits change `.github/workflows/**`.
+        required: false
 
 permissions:
   contents: read
@@ -106,7 +113,18 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    env:
+      # Non-secret App id (an organization variable). With it set, the App key below mints a
+      # short-lived installation token; otherwise only the optional `FORK_SYNC_TOKEN` is used.
+      FORK_SYNC_APP_ID: ${{ vars.FORK_SYNC_APP_ID }}
     steps:
+      - name: Mint a workflows-capable app token
+        id: app-token
+        if: ${{ env.FORK_SYNC_APP_ID != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ env.FORK_SYNC_APP_ID }}
+          private-key: ${{ secrets.FORK_SYNC_APP_PRIVATE_KEY }}
       - name: Check out fork scripts
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -123,7 +141,7 @@ jobs:
           persist-credentials: false
       - name: Fast-forward only to eligible upstream
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           MIRROR: ${{ inputs.mirror }}
         run: python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR"
