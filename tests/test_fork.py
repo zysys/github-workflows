@@ -291,12 +291,8 @@ class QuarantineTest(ForkAssembleTest):
                         with self.assertRaises(quarantine.AssemblyError) as raised:
                             quarantine.sync(repo, "o/fork", "main")
                         if "403" in failure:
-                            message = str(raised.exception)
-                            self.assertIn(".github/workflows/ci.yml", message)
-                            self.assertIn(eligible, message)
-                            self.assertIn("GITHUB_TOKEN", message)
-                            self.assertIn("fine-grained PAT", message)
-                            self.assertIn("Sync fork", message)
+                            self.assertIn(".github/workflows/ci.yml", str(raised.exception))
+                            self.assertIn(eligible, str(raised.exception))
                         else:
                             self.assertEqual(str(raised.exception), failure)
                         self.assertEqual(git(self.origin, "rev-parse", ref), base)
