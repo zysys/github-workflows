@@ -189,9 +189,13 @@ def sync(repo: Path, github_repo: str, mirror: str) -> dict:
                 raise
             raise AssemblyError(
                 f"{exc}; mirror fast-forward {current}..{eligible} changes "
-                f"{', '.join(workflows)}. The token may lack workflow-file write permission; "
-                "run fork sync with an authorized identity, then re-run this workflow. "
-                "Keep the eligible SHA and fast-forward-only policy"
+                f"{', '.join(workflows)}. GITHUB_TOKEN cannot hold the workflows "
+                "permission, so a job token can never update a ref across these files. "
+                "Run fork sync with an identity that may write workflow files (a GitHub "
+                "App installation token or a fine-grained PAT with contents:write and "
+                "workflows, stored once in its vault item), or press Sync fork on the "
+                "mirror once, then re-run this workflow. Keep the eligible SHA and "
+                "fast-forward-only policy"
             ) from exc
     return {
         "action": action,
