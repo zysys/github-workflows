@@ -77,4 +77,5 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           MIRROR: ${{ inputs.mirror }}
+          FORK_DEFER_WORKFLOW_CROSSING: "1"
         run: python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR"

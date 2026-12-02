@@ -320,11 +320,13 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    print(
-        json.dumps(
-            quarantine_policy().sync(Path(args.repo), args.github_repo, args.mirror)
+    result = quarantine_policy().sync(Path(args.repo), args.github_repo, args.mirror)
+    print(json.dumps(result))
+    if result.get("action") == "deferred":
+        print(
+            f"::notice title=Deferred to the authorized sync::{result['detail']}",
+            file=sys.stderr,
         )
-    )
     return 0
 
 

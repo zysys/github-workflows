@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -187,6 +188,16 @@ def sync(repo: Path, github_repo: str, mirror: str) -> dict:
             workflows = workflow_changes(repo, current, eligible)
             if not workflows:
                 raise
+            if os.environ.get("FORK_DEFER_WORKFLOW_CROSSING") == "1":
+                return {
+                    "action": "deferred",
+                    "base": eligible,
+                    "workflows": workflows,
+                    "detail": (
+                        f"mirror fast-forward {current}..{eligible} changes "
+                        f"{', '.join(workflows)}; the authorized sync owns this update"
+                    ),
+                }
             raise AssemblyError(
                 f"{exc}; mirror fast-forward {current}..{eligible} changes "
                 f"{', '.join(workflows)}. A 403 here is typically because GITHUB_TOKEN "
