@@ -310,6 +310,62 @@ class ForkGeneratorsTest(ForkAssembleTest):
         self.assertEqual((repo / "ran-marker").read_text(), "ran\n")
         self.assertEqual(git(repo, "diff", "HEAD"), "")
 
+    def test_bun_workspace_dependencies_install_once_before_generators(self) -> None:
+        repo = self.clone("workspace-dependencies")
+        commit(repo, {"bun.lock": "fixture lock\n"}, "declare Bun workspace")
+        executable_dir = self.tmp / "bin"
+        executable_dir.mkdir()
+        bun = executable_dir / "bun"
+        bun.write_text(
+            "#!/bin/sh\nset -eu\n"
+            '[ "$*" = "install --frozen-lockfile --ignore-scripts" ]\n'
+            "[ -f bun.lock ]\n"
+            "echo installed >> install-calls\n"
+            "mkdir -p node_modules/workspace-dependency\n"
+            "echo dependency-ready > node_modules/workspace-dependency/value\n"
+        )
+        bun.chmod(0o755)
+        generators = [
+            (
+                ".",
+                "cat node_modules/workspace-dependency/value > generated.txt",
+                ["generated.txt"],
+            ),
+            (".", "cp generated.txt second.txt", ["second.txt"]),
+        ]
+        with patch.dict(os.environ, {"PATH": f"{executable_dir}:{os.environ['PATH']}"}):
+            fork.regenerate_artifacts(repo, generators, ENV)
+        self.assertEqual((repo / "generated.txt").read_text(), "dependency-ready\n")
+        self.assertEqual((repo / "second.txt").read_text(), "dependency-ready\n")
+        self.assertEqual((repo / "install-calls").read_text(), "installed\n")
+
+    def test_bun_install_failure_prevents_generation(self) -> None:
+        repo = self.clone("failed-install")
+        commit(repo, {"bun.lock": "fixture lock\n"}, "declare Bun workspace")
+        real_run = subprocess.run
+        with patch.object(fork.subprocess, "run") as run:
+
+            def execute(command, **kwargs):
+                if command[0] == "bun":
+                    return subprocess.CompletedProcess(
+                        command, 9, "", "frozen lock mismatch"
+                    )
+                return real_run(command, **kwargs)
+
+            run.side_effect = execute
+            with self.assertRaisesRegex(fork.AssemblyError, "frozen lock mismatch"):
+                fork.regenerate_artifacts(
+                    repo, [(".", "touch generated.txt", ["generated.txt"])], ENV
+                )
+        self.assertFalse((repo / "generated.txt").exists())
+
+    def test_bun_lock_without_generators_does_not_install(self) -> None:
+        repo = self.clone("no-generators")
+        (repo / "bun.lock").write_text("fixture lock\n")
+        with patch.object(fork.subprocess, "run") as run:
+            fork.regenerate_artifacts(repo, [], ENV)
+        run.assert_not_called()
+
     def test_generator_failure_fails_assembly_with_stderr_and_no_commit(self) -> None:
         self.declare(
             ".\techo partial > generated.txt; echo broken-generator >&2; exit 7\tgenerated.txt\n"
@@ -434,13 +490,17 @@ class QuarantineTest(ForkAssembleTest):
         git(repo, "fetch", "-q", "origin", "ci")
         eligible = git(repo, "rev-parse", "origin/ci")
         graph = quarantine.upstream_graph(repo, [eligible])
-        ref = f"refs/heads/main"
-        failures = (None, "HTTP 403: Resource not accessible by integration", "HTTP 500")
+        ref = "refs/heads/main"
+        failures = (
+            None,
+            "HTTP 403: Resource not accessible by integration",
+            "HTTP 500",
+        )
         for failure in failures:
             with self.subTest(failure=failure):
                 git(self.origin, "update-ref", ref, base)
 
-                def answer(*args: str) -> str:
+                def answer(*args: str, failure: str | None = failure) -> str:
                     if args[:3] == ("api", "--method", "PATCH"):
                         if failure:
                             raise quarantine.AssemblyError(failure)
@@ -455,14 +515,18 @@ class QuarantineTest(ForkAssembleTest):
 
                 with (
                     patch.object(quarantine, "gh", side_effect=answer),
-                    patch.object(quarantine, "observe_upstream", return_value=(eligible, graph)),
+                    patch.object(
+                        quarantine, "observe_upstream", return_value=(eligible, graph)
+                    ),
                     patch.object(quarantine, "eligible_commit", return_value=eligible),
                 ):
                     if failure:
                         with self.assertRaises(quarantine.AssemblyError) as raised:
                             quarantine.sync(repo, "o/fork", "main")
                         if "403" in failure:
-                            self.assertIn(".github/workflows/ci.yml", str(raised.exception))
+                            self.assertIn(
+                                ".github/workflows/ci.yml", str(raised.exception)
+                            )
                             self.assertIn(eligible, str(raised.exception))
                         else:
                             self.assertEqual(str(raised.exception), failure)
@@ -496,7 +560,9 @@ class QuarantineTest(ForkAssembleTest):
         with (
             patch.dict(os.environ, {"FORK_DEFER_WORKFLOW_CROSSING": "1"}),
             patch.object(quarantine, "gh", side_effect=answer),
-            patch.object(quarantine, "observe_upstream", return_value=(eligible, graph)),
+            patch.object(
+                quarantine, "observe_upstream", return_value=(eligible, graph)
+            ),
             patch.object(quarantine, "eligible_commit", return_value=eligible),
         ):
             result = quarantine.sync(repo, "o/fork", "main")
@@ -505,7 +571,9 @@ class QuarantineTest(ForkAssembleTest):
         self.assertEqual(result["base"], eligible)
         self.assertEqual(git(self.origin, "rev-parse", ref), base)
 
-    def test_plain_fast_forward_403_is_not_misreported_as_workflow_permission(self) -> None:
+    def test_plain_fast_forward_403_is_not_misreported_as_workflow_permission(
+        self,
+    ) -> None:
         repo = self.clone("plain-denied")
         base = git(repo, "rev-parse", "HEAD")
         eligible = git(repo, "rev-parse", "origin/feat/a")
@@ -521,9 +589,9 @@ class QuarantineTest(ForkAssembleTest):
             patch.object(quarantine, "gh", side_effect=answer),
             patch.object(quarantine, "observe_upstream", return_value=(eligible, {})),
             patch.object(quarantine, "eligible_commit", return_value=eligible),
+            self.assertRaises(quarantine.AssemblyError) as raised,
         ):
-            with self.assertRaises(quarantine.AssemblyError) as raised:
-                quarantine.sync(repo, "o/fork", "main")
+            quarantine.sync(repo, "o/fork", "main")
         self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
 
     def test_carry_cannot_import_quarantined_upstream(self) -> None:

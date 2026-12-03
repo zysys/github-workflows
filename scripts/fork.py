@@ -147,6 +147,24 @@ def regenerate_artifacts(
         dict.fromkeys(path for _, _, outputs in generators for path in outputs)
     )
     basis = out(repo, "rev-parse", "HEAD")
+    if (repo / "bun.lock").is_file():
+        try:
+            install = subprocess.run(
+                ["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GENERATOR_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AssemblyError(
+                f"generator dependency installation failed: {exc}"
+            ) from exc
+        if install.returncode:
+            raise AssemblyError(
+                f"generator dependency installation failed ({install.returncode}): {failure_text(install)}"
+            )
     for cwd, command, _ in generators:
         directory = repo / cwd
         if not directory.resolve().is_relative_to(repo.resolve()):
