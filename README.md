@@ -164,7 +164,10 @@ undeclared tracked change fails assembly and names the file. Untracked build
 scratch files remain uncommitted.
 
 All changed declared files become **one** deterministic assembly commit,
-`chore(fork): regenerate generated artifacts`; unchanged outputs create no commit.
+`chore(fork): regenerate generated artifacts`, carrying the trailer
+`Fork-Assembly-Base: true`; unchanged outputs create no commit. Push gates can
+use that explicit provenance to exclude inherited generated artifacts from a
+new topic's authored changes, even before the local assembly has a remote ref.
 The manifest is read from `origin/fork` and captured in `plan.json`, so check and
 build runners replay the same declaration, not a later config revision. Generators
 must produce deterministic content. The normal `tools` and `build_env` inputs are
