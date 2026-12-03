@@ -160,8 +160,11 @@ All changed declared files become **one** deterministic assembly commit,
 The manifest is read from `origin/fork` and captured in `plan.json`, so check and
 build runners replay the same declaration, not a later config revision. Generators
 must produce deterministic content. The normal `tools` and `build_env` inputs are
-available before assembly on plan, check, and build runners; install dependencies
-needed by a generator in its command when necessary.
+available before assembly on plan, check, and build runners. When generators are
+declared and the assembled root contains `bun.lock`, the assembler runs
+`bun install --frozen-lockfile --ignore-scripts` once before the first generator.
+Lifecycle scripts stay disabled so a prepare-time generated-artifact check cannot
+run before regeneration. Other ecosystems keep their existing command setup.
 
 For oh-my-pi, the example declaration is (the separators below are tabs):
 
