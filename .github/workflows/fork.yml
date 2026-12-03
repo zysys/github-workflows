@@ -96,6 +96,9 @@ on:
         description: "`true` when the latest release already ships this merge."
         value: ${{ jobs.plan.outputs.skip }}
     secrets:
+      FORK_SYNC_APP_PRIVATE_KEY:
+        description: Optional private key for the workflows-capable sync App.
+        required: false
       FORK_SYNC_TOKEN:
         description: >-
           A credential able to write workflow files (Contents: write and Workflows: write): an App
