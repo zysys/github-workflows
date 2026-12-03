@@ -500,7 +500,7 @@ class QuarantineTest(ForkAssembleTest):
             with self.subTest(failure=failure):
                 git(self.origin, "update-ref", ref, base)
 
-                def answer(*args: str) -> str:
+                def answer(*args: str, failure: str | None = failure) -> str:
                     if args[:3] == ("api", "--method", "PATCH"):
                         if failure:
                             raise quarantine.AssemblyError(failure)
@@ -589,9 +589,9 @@ class QuarantineTest(ForkAssembleTest):
             patch.object(quarantine, "gh", side_effect=answer),
             patch.object(quarantine, "observe_upstream", return_value=(eligible, {})),
             patch.object(quarantine, "eligible_commit", return_value=eligible),
+            self.assertRaises(quarantine.AssemblyError) as raised,
         ):
-            with self.assertRaises(quarantine.AssemblyError) as raised:
-                quarantine.sync(repo, "o/fork", "main")
+            quarantine.sync(repo, "o/fork", "main")
         self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
 
     def test_carry_cannot_import_quarantined_upstream(self) -> None:
