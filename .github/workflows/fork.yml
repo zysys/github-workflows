@@ -36,6 +36,10 @@ on:
         description: The fork's branch that mirrors upstream's default branch (fast-forwarded, never committed to).
         type: string
         default: main
+      base:
+        description: Optional full upstream commit SHA to assemble exactly; ancestry and 72-hour quarantine still apply.
+        type: string
+        default: ""
       build:
         description: Shell command, run at the root of the merged tree, that builds the binary.
         type: string
@@ -92,6 +96,9 @@ on:
         description: "`true` when the latest release already ships this merge."
         value: ${{ jobs.plan.outputs.skip }}
     secrets:
+      FORK_SYNC_APP_PRIVATE_KEY:
+        description: Optional private key for the workflows-capable sync App.
+        required: false
       FORK_SYNC_TOKEN:
         description: >-
           A credential able to write workflow files (Contents: write and Workflows: write): an App
@@ -128,6 +135,9 @@ jobs:
         with:
           app-id: ${{ env.FORK_SYNC_APP_ID }}
           private-key: ${{ secrets.FORK_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+          repositories: ${{ github.event.repository.name }}
       - name: Check out fork scripts
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -222,14 +232,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           FORCE: ${{ inputs.force }}
           MIRROR: ${{ inputs.mirror }}
+          BASE: ${{ inputs.base }}
         run: |
           set -euo pipefail
           branches=config/.fork/branches
           [ -f "$branches" ] || : > "$branches"
           upstream="$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')"
           [ -n "$upstream" ] || { echo "::error::No upstream: refusing unverified assembly"; exit 1; }
+          base_args=()
+          [ -z "$BASE" ] || base_args=(--base "$BASE")
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --base-branch "$MIRROR" --branches "$branches" \
-            --rr-cache config/.fork/rr-cache --upstream "$upstream" --out plan.json
+            --rr-cache config/.fork/rr-cache --upstream "$upstream" "${base_args[@]}" --out plan.json
           base="$(jq -r .base plan.json)"
           head="$(jq -r .head plan.json)"
           tag="build-$(date -u +%Y%m%d%H%M%S)-${base:0:7}-${head:0:7}"

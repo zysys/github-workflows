@@ -21,6 +21,14 @@ only the already-built check, never quarantine. Own published fork releases
 remain immediately installable (`minimum_release_age=0`): delaying our release
 again is not an upstream quarantine.
 
+Pin a verified assembly base with reusable workflow input `base` or local
+`HK=0 python3 scripts/fork.py assemble --repo DIR --base FULL_SHA --upstream OWNER/REPO`.
+The optional pin must be a full 40-character commit SHA ancestral to the observed
+upstream default-branch tip, with complete ancestry at least 72 hours old. It
+selects that exact base even after upstream advances; omitting it keeps automatic
+eligible-base selection. `--base` cannot be combined with `--plan`; saved plans
+already pin their base and undergo the same ancestry and quarantine checks.
+
 This is a commit-timestamp grace period, not a release-publication-age policy
 or protection against forged/backdated timestamps, rewritten or unpublished
 upstream history, or copied upstream code with different commit identities.
