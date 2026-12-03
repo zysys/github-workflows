@@ -216,7 +216,18 @@ def regenerate_artifacts(
             f"cannot inspect generated artifacts: {failure_text(staged)}"
         )
     if staged.returncode == 1:
-        git(repo, "commit", "--only", "-m", GENERATORS_COMMIT, "--", *specs, env=env)
+        git(
+            repo,
+            "commit",
+            "--only",
+            "-m",
+            GENERATORS_COMMIT,
+            "-m",
+            "Fork-Assembly-Base: true",
+            "--",
+            *specs,
+            env=env,
+        )
 
 
 def rr_cache_dir(repo: Path) -> Path:

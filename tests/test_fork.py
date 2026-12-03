@@ -292,6 +292,15 @@ class ForkGeneratorsTest(ForkAssembleTest):
             (first / "generated.txt").read_text(),
             "feature a\nline one\nline two (b)\nline three\n",
         )
+        self.assertEqual(
+            git(
+                first,
+                "log",
+                "-1",
+                "--format=%(trailers:key=Fork-Assembly-Base,valueonly)",
+            ),
+            "true",
+        )
         self.assertEqual(git(first, "rev-list", "--count", "HEAD^..HEAD"), "1")
         self.assertEqual(report["head"], git(first, "rev-parse", "HEAD"))
         self.assertEqual(report["tree"], git(first, "rev-parse", "HEAD^{tree}"))
