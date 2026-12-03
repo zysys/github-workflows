@@ -97,6 +97,7 @@ permissions:
 
 env:
   FORK_SCRIPT: .zysys/scripts/fork.py
+  MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/work
 
 jobs:
   sync:
@@ -160,6 +161,27 @@ jobs:
           path: work
           fetch-depth: 0
           persist-credentials: false
+      - &assembly-tools
+        name: Install assembly tools
+        if: inputs.tools != ''
+        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: false
+          cache: false
+      - &assembly-environment
+        name: Prepare assembly environment
+        env:
+          INPUT_TOOLS: ${{ inputs.tools }}
+          INPUT_BUILD_ENV: ${{ inputs.build_env }}
+          MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/work
+        run: |
+          set -euo pipefail
+          while IFS= read -r line; do [ -n "$line" ] && echo "${line?}" >> "$GITHUB_ENV"; done <<< "${INPUT_BUILD_ENV:-}"
+          if [ -n "${INPUT_TOOLS:-}" ]; then
+            # shellcheck disable=SC2086 # tool specs are space-separated by contract
+            mise use -g --yes $INPUT_TOOLS
+            echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+          fi
       - name: Merge the mirror and the listed branches
         id: plan
         env:
@@ -232,6 +254,8 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: fork-plan
+      - *assembly-tools
+      - *assembly-environment
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
@@ -249,12 +273,6 @@ jobs:
         with:
           workspaces: work
           key: check
-      - name: Install tools
-        if: inputs.tools != ''
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
-        with:
-          install: false
-          cache: false
       - name: Check the merged tree
         working-directory: work
         env:
@@ -262,15 +280,7 @@ jobs:
           INPUT_TOOLS: ${{ inputs.tools }}
           INPUT_BUILD_ENV: ${{ inputs.build_env }}
           MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/work
-        run: |
-          set -euo pipefail
-          while IFS= read -r line; do [ -n "$line" ] && export "${line?}"; done <<< "${INPUT_BUILD_ENV:-}"
-          if [ -n "${INPUT_TOOLS:-}" ]; then
-            # shellcheck disable=SC2086 # tool specs are space-separated by contract
-            mise use -g --yes $INPUT_TOOLS
-            export PATH="$HOME/.local/share/mise/shims:$PATH"
-          fi
-          bash -euo pipefail -c "$INPUT_CHECK"
+        run: bash -euo pipefail -c "$INPUT_CHECK"
 
   build:
     name: Build ${{ matrix.target }}
@@ -307,6 +317,8 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: fork-plan
+      - *assembly-tools
+      - *assembly-environment
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
@@ -318,12 +330,6 @@ jobs:
             echo "::error title=Merge differs::this runner merged $got, the plan merged $HEAD_SHA"
             exit 1
           fi
-      - name: Install tools
-        if: inputs.tools != ''
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
-        with:
-          install: false
-          cache: false
       - name: Restore Rust build cache
         if: hashFiles('work/Cargo.lock') != ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -358,12 +364,6 @@ jobs:
           MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/work
         run: |
           set -euo pipefail
-          while IFS= read -r line; do [ -n "$line" ] && export "${line?}"; done <<< "${INPUT_BUILD_ENV:-}"
-          if [ -n "${INPUT_TOOLS:-}" ]; then
-            # shellcheck disable=SC2086
-            mise use -g --yes $INPUT_TOOLS
-            export PATH="$HOME/.local/share/mise/shims:$PATH"
-          fi
           bash -euo pipefail -c "$INPUT_BUILD"
       - name: Smoke-test the built binary
         working-directory: work

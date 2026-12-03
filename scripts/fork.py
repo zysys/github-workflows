@@ -31,6 +31,9 @@ from pathlib import Path
 
 IDENTITY = ("fork-assemble", "fork-assemble@users.noreply.github.com")
 EXIT_CONFLICT = 3
+GENERATORS_PATH = ".fork/generators"
+GENERATORS_COMMIT = "chore(fork): regenerate generated artifacts"
+GENERATOR_TIMEOUT_SECONDS = 3600
 # The same merge on every machine: no hooks, no signing, one conflict style (rerere keys
 # recorded resolutions on the conflict text), rerere on.
 GIT_CONFIG = [
@@ -91,6 +94,111 @@ def read_branch_list(path: Path) -> list[str]:
             raise AssemblyError(f"{path}: branch {line} is listed twice")
         names.append(line)
     return names
+
+
+def generator_manifest(repo: Path) -> str:
+    """Read optional config from origin/fork, never from a carried topic's tree."""
+    ref = "refs/remotes/origin/fork"
+    if git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).returncode:
+        return ""
+    if not out(repo, "ls-tree", "--name-only", ref, "--", GENERATORS_PATH):
+        return ""
+    return git(repo, "show", f"{ref}:{GENERATORS_PATH}").stdout
+
+
+def declared_generators(text: str) -> list[tuple[str, str, list[str]]]:
+    """Tab-separated cwd, shell command, and one or more literal output paths."""
+    generators = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0]
+        if not line.strip():
+            continue
+        fields = [field.strip() for field in line.split("\t")]
+        if len(fields) < 3 or not fields[1]:
+            raise AssemblyError(
+                f"{GENERATORS_PATH}:{number}: expected cwd, command, and output paths separated by tabs"
+            )
+        cwd, command, *paths = fields
+        for index, name in enumerate([cwd, *paths]):
+            path = Path(name)
+            if (
+                not name
+                or path.is_absolute()
+                or ".." in path.parts
+                or ".git" in path.parts
+                or (index > 0 and path == Path("."))
+            ):
+                raise AssemblyError(
+                    f"{GENERATORS_PATH}:{number}: unsafe repository path {name!r}"
+                )
+        generators.append(
+            (str(Path(cwd)), command, [str(Path(path)) for path in paths])
+        )
+    return generators
+
+
+def regenerate_artifacts(
+    repo: Path, generators: list[tuple[str, str, list[str]]], env: dict[str, str]
+) -> None:
+    """Run the full declaration, then commit only its changed outputs once."""
+    if not generators:
+        return
+    paths = list(
+        dict.fromkeys(path for _, _, outputs in generators for path in outputs)
+    )
+    basis = out(repo, "rev-parse", "HEAD")
+    for cwd, command, _ in generators:
+        directory = repo / cwd
+        if not directory.resolve().is_relative_to(repo.resolve()):
+            raise AssemblyError(f"generator cwd escapes repository: {cwd}")
+        try:
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", command],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GENERATOR_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AssemblyError(f"generator {command!r} failed: {exc}") from exc
+        if proc.returncode:
+            raise AssemblyError(
+                f"generator {command!r} failed ({proc.returncode}): {failure_text(proc)}"
+            )
+    if out(repo, "rev-parse", "HEAD") != basis:
+        raise AssemblyError("generator changed assembly HEAD; preserve the workspace")
+    changed = git(
+        repo, "diff", "HEAD", "--name-only", "--no-renames", "-z"
+    ).stdout.split("\0")
+    undeclared = [path for path in changed if path and path not in paths]
+    if undeclared:
+        raise AssemblyError(
+            "generators changed undeclared tracked files: " + ", ".join(undeclared)
+        )
+    for path in paths:
+        if not (repo / path).resolve().is_relative_to(repo.resolve()):
+            raise AssemblyError(f"generator output escapes repository: {path}")
+        if (repo / path).is_dir():
+            raise AssemblyError(
+                f"generator output must name a file, not a directory: {path}"
+            )
+    # Literal pathspecs and --only keep unrelated staged or untracked files out.
+    specs = [
+        f":(literal){path}"
+        for path in paths
+        if path in changed or (repo / path).exists()
+    ]
+    if not specs:
+        return
+    git(repo, "add", "-f", "-A", "--", *specs)
+    staged = git(repo, "diff", "--cached", "--quiet", "--", *specs, check=False)
+    if staged.returncode not in (0, 1):
+        raise AssemblyError(
+            f"cannot inspect generated artifacts: {failure_text(staged)}"
+        )
+    if staged.returncode == 1:
+        git(repo, "commit", "--only", "-m", GENERATORS_COMMIT, "--", *specs, env=env)
 
 
 def rr_cache_dir(repo: Path) -> Path:
@@ -171,7 +279,12 @@ def resolve_plan(repo: Path, base_branch: str, branches: list[str]) -> dict:
                 f"branch {name} is listed in .fork/branches but is not on origin: push it or remove the line"
             )
         resolved.append({"name": name, "sha": proc.stdout.strip()})
-    return {"base_branch": base_branch, "base": base, "branches": resolved}
+    return {
+        "base_branch": base_branch,
+        "base": base,
+        "branches": resolved,
+        "generators": generator_manifest(repo),
+    }
 
 
 def merge_env(repo: Path, base: str) -> dict[str, str]:
@@ -194,6 +307,8 @@ def unmerged(repo: Path) -> list[str]:
 
 
 def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
+    manifest = plan.get("generators", "")
+    generators = declared_generators(manifest)
     base = plan["base"]
     env = merge_env(repo, base)
     git(repo, "checkout", "--quiet", "--detach", base)
@@ -268,6 +383,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
             # rerere resolved and staged every conflict: finish the merge deterministically.
             git(repo, "commit", "--no-verify", "-m", message, env=env)
         result_branches.append({**entry, "state": "merged"})
+    regenerate_artifacts(repo, generators, env)
     head = out(repo, "rev-parse", "HEAD")
     return {
         "status": "ok",
@@ -277,6 +393,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         "tree": out(repo, "rev-parse", "HEAD^{tree}"),
         "branches": result_branches,
         "warnings": warnings,
+        "generators": manifest,
     }
 
 

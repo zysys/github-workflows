@@ -122,12 +122,49 @@ Then in mise config:
 Builds and ships a customized fork of someone else's CLI, in any language, so `mise` installs it. Every fork has the same layout:
 
 - The upstream-named branch (`main` or `master`) mirrors upstream and only ever fast-forwards.
-- The default branch `fork` holds only this caller, `.fork/branches` (the topic branches to carry, in merge order) and `.fork/rr-cache` (recorded conflict resolutions, replayed with `git rerere`).
+- The default branch `fork` holds only this caller, `.fork/branches` (the topic branches to carry, in merge order), optional `.fork/generators`, and `.fork/rr-cache` (recorded conflict resolutions, replayed with `git rerere`).
 - Each customization is a topic branch cut from the mirror, so it is also a clean upstream pull request.
 
 A run fast-forwards the mirror, merges the mirror plus every listed branch (`scripts/fork.py assemble`, deterministic), then runs `check` on that merged tree beside each target build, publishes a **prerelease**, installs that exact tag with `mise` on each target and runs `smoke`, then promotes it to latest. A conflict, a red check or a failed install stops the run before machines see anything: `mise` never installs a prerelease as `latest`. A run whose merge equals the latest release's `build_commit:` is skipped unless `force` is set.
 
 The local `fork` tool (`~/.omp/agent/tools/fork`) writes the caller, lands topic branches, records conflict resolutions and fast-forwards every mirror daily.
+
+### Generated artifacts
+
+Declare generators in `.fork/generators` on the fork's **config branch**, not a
+carried topic. Like `.fork/branches`, this is an ordered line manifest: blanks
+and `#` comments are ignored. Each record has **literal tab separators**:
+
+```text
+cwd<TAB>shell command<TAB>output path[<TAB>another output path...]
+```
+
+`cwd` and output file paths are relative to the assembled repository root; use
+`.` for root. Absolute paths, `..` components, `.git`, empty commands or paths,
+and malformed records fail assembly with the manifest line number. Output paths
+are literal files, not globs or directories. Commands run once in manifest order
+through `bash -euo pipefail -c`, after every topic has merged, with a one-hour
+limit per command. A failing command fails assembly and reports its stderr.
+Commands must not modify Git history/index or undeclared tracked files; any
+undeclared tracked change fails assembly and names the file. Untracked build
+scratch files remain uncommitted.
+
+All changed declared files become **one** deterministic assembly commit,
+`chore(fork): regenerate generated artifacts`; unchanged outputs create no commit.
+The manifest is read from `origin/fork` and captured in `plan.json`, so check and
+build runners replay the same declaration, not a later config revision. Generators
+must produce deterministic content. The normal `tools` and `build_env` inputs are
+available before assembly on plan, check, and build runners; install dependencies
+needed by a generator in its command when necessary.
+
+For oh-my-pi, the example declaration is (the separators below are tabs):
+
+```text
+packages/collab-web bun run gen:export-viewer --write packages/coding-agent/src/export/html/viewer.generated.json
+```
+
+This is an example only; adopting it requires updating the fork's config branch
+and pinning a shared-workflow commit that supports generators.
 
 ### Usage
 
