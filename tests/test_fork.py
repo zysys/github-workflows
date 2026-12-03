@@ -237,6 +237,177 @@ class ForkAssembleTest(unittest.TestCase):
             fork.read_branch_list(self.branches_file("feat/a", "feat/a"))
 
 
+class ForkGeneratorsTest(ForkAssembleTest):
+    def declare(self, text: str) -> None:
+        git(self.seed, "switch", "-q", "-c", "fork")
+        commit(self.seed, {".fork/generators": text}, "declare generators")
+        git(self.seed, "push", "-q", str(self.origin), "fork")
+        git(self.seed, "switch", "-q", "main")
+
+    def generate(self, repo: Path, *extra: str) -> tuple[int, dict, str]:
+        result = self.tmp / f"generated-{repo.name}.json"
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(repo),
+                    "--fetch",
+                    "--branches",
+                    str(self.branches_file("feat/a", "feat/b")),
+                    "--out",
+                    str(result),
+                    *extra,
+                ]
+            )
+        report = json.loads(result.read_text()) if result.exists() else {}
+        return code, report, stderr.getvalue()
+
+    def test_changed_outputs_form_one_deterministic_commit_after_all_topics(
+        self,
+    ) -> None:
+        self.declare(
+            "# cwd, command, output paths (tabs)\n"
+            ".\tcat a.txt app.txt > generated.txt; echo scratch > scratch.txt\tgenerated.txt\n"
+            ".\tcp generated.txt second.txt\tsecond.txt\n"
+        )
+        first = self.clone("generated-one")
+        code, report, stderr = self.generate(first)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            git(first, "log", "-1", "--format=%s"),
+            "chore(fork): regenerate generated artifacts",
+        )
+        self.assertEqual(
+            git(
+                first, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"
+            ).splitlines(),
+            ["generated.txt", "second.txt"],
+        )
+        self.assertEqual(
+            (first / "generated.txt").read_text(),
+            "feature a\nline one\nline two (b)\nline three\n",
+        )
+        self.assertEqual(git(first, "rev-list", "--count", "HEAD^..HEAD"), "1")
+        self.assertEqual(report["head"], git(first, "rev-parse", "HEAD"))
+        self.assertEqual(report["tree"], git(first, "rev-parse", "HEAD^{tree}"))
+        code, rebuilt, stderr = self.generate(self.clone("generated-two"))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["head"], rebuilt["head"])
+
+    def test_unchanged_outputs_make_no_commit(self) -> None:
+        self.declare(
+            ".\tcat app.txt > app.txt.tmp; mv app.txt.tmp app.txt; echo ran > ran-marker\tapp.txt\n"
+        )
+        repo = self.clone("unchanged")
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
+        self.assertEqual((repo / "ran-marker").read_text(), "ran\n")
+        self.assertEqual(git(repo, "diff", "HEAD"), "")
+
+    def test_generator_failure_fails_assembly_with_stderr_and_no_commit(self) -> None:
+        self.declare(
+            ".\techo partial > generated.txt; echo broken-generator >&2; exit 7\tgenerated.txt\n"
+        )
+        repo = self.clone("failed-generator")
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("broken-generator", stderr)
+        self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
+
+    def test_undeclared_tracked_changes_fail_and_name_the_file(self) -> None:
+        self.declare(
+            ".\techo new > generated.txt; echo changed > README\tgenerated.txt\n"
+        )
+        repo = self.clone("undeclared")
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("README", stderr)
+        self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
+
+    def test_malformed_records_fail_with_line_number(self) -> None:
+        for index, record in enumerate(
+            [
+                ".\techo incomplete",
+                ".\t\toutput",
+                "/tmp\techo x\toutput",
+                "../elsewhere\techo x\toutput",
+                ".\techo x\t/tmp/output",
+                ".\techo x\tparent/../output",
+                ".\techo x\t",
+            ]
+        ):
+            with self.subTest(record=record):
+                if index == 0:
+                    self.declare("# comment\n" + record + "\n")
+                else:
+                    git(self.seed, "switch", "-q", "fork")
+                    commit(
+                        self.seed,
+                        {".fork/generators": "# comment\n" + record + "\n"},
+                        "change declaration",
+                    )
+                    git(self.seed, "push", "-q", str(self.origin), "fork")
+                    git(self.seed, "switch", "-q", "main")
+                code, _, stderr = self.generate(self.clone(f"invalid-{index}"))
+                self.assertEqual(code, fork.EXIT_USAGE)
+                self.assertIn(".fork/generators:2", stderr)
+
+    def test_cwd_is_relative_to_assembled_root(self) -> None:
+        self.declare(
+            "subdir\tcat ../a.txt ../app.txt > ../generated.txt\tgenerated.txt\n"
+        )
+        repo = self.clone("cwd")
+        (repo / "subdir").mkdir()
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue((repo / "generated.txt").read_text().startswith("feature a\n"))
+
+    def test_saved_plan_pins_generators_across_config_changes(self) -> None:
+        self.declare(".\techo original > generated.txt\tgenerated.txt\n")
+        code, planned, stderr = self.generate(self.clone("plan-generators"))
+        self.assertEqual(code, 0, stderr)
+        saved = self.tmp / "generators-plan.json"
+        saved.write_text(json.dumps(planned))
+        git(self.seed, "switch", "-q", "fork")
+        commit(
+            self.seed,
+            {".fork/generators": ".\texit 9\tgenerated.txt\n"},
+            "change generators",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "fork")
+        rebuilt = self.clone("replay-generators")
+        code, report, stderr = self.generate(rebuilt, "--plan", str(saved))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["head"], planned["head"])
+        self.assertEqual((rebuilt / "generated.txt").read_text(), "original\n")
+
+    def test_deleted_declared_output_is_committed(self) -> None:
+        self.declare(".\trm README\tREADME\n")
+        repo = self.clone("deleted-output")
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            git(repo, "diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"),
+            "D\tREADME",
+        )
+
+    def test_later_generator_failure_does_not_commit_earlier_output(self) -> None:
+        self.declare(
+            ".\techo first > generated.txt\tgenerated.txt\n.\techo later-failure >&2; exit 8\tsecond.txt\n"
+        )
+        repo = self.clone("partial")
+        code, _, stderr = self.generate(repo)
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("later-failure", stderr)
+        self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
+
+
 class QuarantineTest(ForkAssembleTest):
     def test_cutoff_and_fast_forward(self) -> None:
         repo = self.clone("age")
