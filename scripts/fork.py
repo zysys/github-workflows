@@ -431,9 +431,21 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         if args.fetch:
             fetch(repo, args.base_branch, names)
         plan = resolve_plan(repo, args.base_branch, names)
+    if args.base:
+        if args.plan:
+            raise AssemblyError("--base cannot be combined with --plan")
+        if not args.upstream:
+            raise AssemblyError("--base requires --upstream to enforce quarantine")
+        if len(args.base) != 40 or any(
+            c not in "0123456789abcdefABCDEF" for c in args.base
+        ):
+            raise AssemblyError(
+                f"--base requires a full 40-character commit SHA: {args.base}"
+            )
+        plan["base"] = args.base.lower()
     if args.upstream:
         plan = quarantine_policy().assembly_plan(
-            repo, plan, args.upstream, pinned=bool(args.plan)
+            repo, plan, args.upstream, pinned=bool(args.plan or args.base)
         )
     result = assemble(repo, plan, keep_conflict=args.keep_conflict)
     text = json.dumps(result, indent=2)
@@ -469,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     a = sub.add_parser("assemble", help="merge main + listed branches")
+    a.add_argument("--base", help="exact full upstream commit SHA; requires --upstream")
     a.add_argument("--repo", required=True)
     a.add_argument(
         "--upstream", help="upstream owner/repo: enforce 72-hour ancestry grace"

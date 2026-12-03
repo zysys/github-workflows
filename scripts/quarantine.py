@@ -141,6 +141,16 @@ def validate_upstream(
 def assembly_plan(repo: Path, plan: dict, upstream: str, *, pinned: bool) -> dict:
     tip, graph = observe_upstream(repo, upstream)
     cutoff = int(time.time()) - GRACE_SECONDS
+    if (
+        pinned
+        and git(
+            repo, "merge-base", "--is-ancestor", plan["base"], tip, check=False
+        ).returncode
+        != 0
+    ):
+        raise AssemblyError(
+            f"pinned base {plan['base']} is not an ancestor of observed upstream tip {tip}"
+        )
     if not pinned:
         if (
             git(

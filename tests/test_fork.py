@@ -464,6 +464,60 @@ class ForkGeneratorsTest(ForkAssembleTest):
         self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
 
 
+class PinnedBaseTest(ForkAssembleTest):
+    def run_pinned(self, repo, base, tip, graph, cutoff):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(quarantine, "observe_upstream", return_value=(tip, graph)),
+            patch.object(
+                quarantine.time, "time", return_value=cutoff + quarantine.GRACE_SECONDS
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    base,
+                    "--upstream",
+                    "example/upstream",
+                ]
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_exact_earlier_eligible_base_survives_upstream_advance(self):
+        repo = self.clone("pinned-old")
+        base = git(repo, "rev-parse", "HEAD")
+        tip = git(repo, "rev-parse", "origin/feat/a")
+        graph = quarantine.upstream_graph(repo, [tip])
+        cutoff = max(graph.values())
+        git(repo, "update-ref", "refs/remotes/origin/main", tip)
+        code, report, stderr = self.run_pinned(repo, base, tip, graph, cutoff)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(report)["base"], base)
+        self.assertEqual(json.loads(report)["head"], base)
+
+    def test_base_outside_observed_upstream_is_refused(self):
+        repo = self.clone("pinned-diverged")
+        tip = git(repo, "rev-parse", "HEAD")
+        base = git(repo, "rev-parse", "origin/feat/b")
+        graph = quarantine.upstream_graph(repo, [tip, base])
+        code, _, stderr = self.run_pinned(repo, base, tip, graph, max(graph.values()))
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("not an ancestor", stderr)
+
+    def test_young_base_is_refused(self):
+        repo = self.clone("pinned-young")
+        tip = git(repo, "rev-parse", "origin/feat/a")
+        graph = quarantine.upstream_graph(repo, [tip])
+        code, _, stderr = self.run_pinned(repo, tip, tip, graph, graph[tip] - 1)
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("too young", stderr)
+
+
 class QuarantineTest(ForkAssembleTest):
     def test_cutoff_and_fast_forward(self) -> None:
         repo = self.clone("age")

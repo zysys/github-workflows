@@ -36,6 +36,10 @@ on:
         description: The fork's branch that mirrors upstream's default branch (fast-forwarded, never committed to).
         type: string
         default: main
+      base:
+        description: Optional full upstream commit SHA to assemble exactly; ancestry and 72-hour quarantine still apply.
+        type: string
+        default: ""
       build:
         description: Shell command, run at the root of the merged tree, that builds the binary.
         type: string
@@ -222,14 +226,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           FORCE: ${{ inputs.force }}
           MIRROR: ${{ inputs.mirror }}
+          BASE: ${{ inputs.base }}
         run: |
           set -euo pipefail
           branches=config/.fork/branches
           [ -f "$branches" ] || : > "$branches"
           upstream="$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')"
           [ -n "$upstream" ] || { echo "::error::No upstream: refusing unverified assembly"; exit 1; }
+          base_args=()
+          [ -z "$BASE" ] || base_args=(--base "$BASE")
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --base-branch "$MIRROR" --branches "$branches" \
-            --rr-cache config/.fork/rr-cache --upstream "$upstream" --out plan.json
+            --rr-cache config/.fork/rr-cache --upstream "$upstream" "${base_args[@]}" --out plan.json
           base="$(jq -r .base plan.json)"
           head="$(jq -r .head plan.json)"
           tag="build-$(date -u +%Y%m%d%H%M%S)-${base:0:7}-${head:0:7}"
