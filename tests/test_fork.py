@@ -473,6 +473,46 @@ class ForkGeneratorsTest(ForkAssembleTest):
         self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
 
 
+class PlannedBaseFetchTest(ForkAssembleTest):
+    def test_replay_fetches_a_planned_base_the_mirror_clone_lacks(self) -> None:
+        git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        planned = self.clone("planned")
+        base = git(planned, "rev-parse", "origin/feat/a")
+        plan = fork.resolve_plan(planned, "main", ["feat/b"])
+        plan["base"] = base
+        plan_file = self.tmp / "plan.json"
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        replay = self.tmp / "replay"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "-q",
+                "--single-branch",
+                "-b",
+                "main",
+                f"file://{self.origin}",
+                str(replay),
+            ],
+            env=ENV,
+            check=True,
+        )
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(replay, "cat-file", "-e", f"{base}^{{commit}}")
+        code = fork.main(
+            ["assemble", "--repo", str(replay), "--fetch", "--plan", str(plan_file)]
+        )
+        self.assertEqual(code, 0)
+        git(replay, "merge-base", "--is-ancestor", base, "HEAD")
+
+    def test_unfetchable_planned_base_is_named_not_a_bad_object(self) -> None:
+        repo = self.clone("unfetchable")
+        missing = "0123456789abcdef0123456789abcdef01234567"
+        with self.assertRaises(fork.AssemblyError) as raised:
+            fork.ensure_commit(repo, missing)
+        self.assertIn("planned base", str(raised.exception))
+
+
 class PinnedBaseTest(ForkAssembleTest):
     def run_pinned(self, repo, base, tip, graph, cutoff):
         stdout, stderr = io.StringIO(), io.StringIO()

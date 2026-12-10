@@ -275,6 +275,22 @@ def fetch(repo: Path, base_branch: str, branches: list[str]) -> None:
     git(repo, "fetch", "--quiet", "--no-tags", "origin", *refspecs)
 
 
+def ensure_commit(repo: Path, sha: str) -> None:
+    """Make a plan's pinned base present in the clone.
+
+    The planning job may pin an eligible upstream commit that is ahead of the mirror, because the
+    72-hour quarantine can open between the mirror sync and the plan. Later jobs clone only the
+    mirror, so the commit is fetched by id from the fork, whose network holds upstream's objects.
+    """
+    if git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0:
+        return
+    proc = git(repo, "fetch", "--quiet", "--no-tags", "origin", sha, check=False)
+    if proc.returncode != 0:
+        raise AssemblyError(
+            f"planned base {sha} is not in this clone and could not be fetched: {failure_text(proc)}"
+        )
+
+
 def quarantine_policy():
     if __package__:
         from . import quarantine
@@ -437,6 +453,7 @@ def cmd_assemble(args: argparse.Namespace) -> int:
                 plan.get("base_branch", args.base_branch),
                 [b["name"] for b in plan["branches"]],
             )
+            ensure_commit(repo, plan["base"])
     else:
         names = read_branch_list(Path(args.branches)) if args.branches else []
         if args.fetch:
