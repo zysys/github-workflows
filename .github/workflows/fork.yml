@@ -32,6 +32,12 @@ on:
           so the merge rules never drift from the workflow that calls them.
         type: string
         required: true
+      upstream:
+        description: >-
+          Upstream owner/repo, for a repository that is not a GitHub fork (a private mod of a public
+          project). Empty reads the fork parent.
+        type: string
+        default: ""
       mirror:
         description: The fork's branch that mirrors upstream's default branch (fast-forwarded, never committed to).
         type: string
@@ -157,10 +163,11 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           MIRROR: ${{ inputs.mirror }}
+          UPSTREAM: ${{ inputs.upstream }}
           FORK_DEFER_WORKFLOW_CROSSING: "1"
         run: |
           set -euo pipefail
-          python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" \
+          python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" --upstream "$UPSTREAM" \
             | tee sync-result.json
       - name: Record a deferred workflow-crossing fast-forward
         id: deferred
@@ -233,11 +240,12 @@ jobs:
           FORCE: ${{ inputs.force }}
           MIRROR: ${{ inputs.mirror }}
           BASE: ${{ inputs.base }}
+          UPSTREAM: ${{ inputs.upstream }}
         run: |
           set -euo pipefail
           branches=config/.fork/branches
           [ -f "$branches" ] || : > "$branches"
-          upstream="$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')"
+          upstream="${UPSTREAM:-$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')}"
           [ -n "$upstream" ] || { echo "::error::No upstream: refusing unverified assembly"; exit 1; }
           base_args=()
           [ -z "$BASE" ] || base_args=(--base "$BASE")

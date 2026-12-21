@@ -164,8 +164,10 @@ def assembly_plan(repo: Path, plan: dict, upstream: str, *, pinned: bool) -> dic
     return plan
 
 
-def sync(repo: Path, github_repo: str, mirror: str) -> dict:
-    parent = gh("api", f"repos/{github_repo}", "--jq", ".parent.full_name // empty")
+def sync(repo: Path, github_repo: str, mirror: str, upstream: str = "") -> dict:
+    parent = upstream or gh(
+        "api", f"repos/{github_repo}", "--jq", ".parent.full_name // empty"
+    )
     if not parent:
         raise AssemblyError("no upstream parent; refusing unverified sync")
     tip, graph = observe_upstream(repo, parent)
