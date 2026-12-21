@@ -220,19 +220,6 @@ def wire_mergers(repo: Path, mergers: list[tuple[str, str]]) -> None:
         attributes.write_text(kept, encoding="utf-8")
 
 
-def keep_current_side(repo: Path, paths: list[str]) -> None:
-    """Resolve conflicted generated outputs to this side (they are regenerated after the last
-    merge). A path this side deleted has no current stage: stay deleted."""
-    for path in paths:
-        spec = f":(literal){path}"
-        stages = out(repo, "ls-files", "-u", "--", spec).splitlines()
-        if any(line.split("\t")[0].split()[2] == "2" for line in stages):
-            git(repo, "checkout", "--ours", "--", spec)
-            git(repo, "add", "-f", "--", spec)
-        else:
-            git(repo, "rm", "-q", "-f", "--", spec)
-
-
 def regenerate_artifacts(
     repo: Path, generators: list[tuple[str, str, list[str]]], env: dict[str, str]
 ) -> None:
@@ -453,7 +440,6 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
     generators = declared_generators(manifest)
     mergers_text = plan.get("mergers", "")
     mergers = declared_mergers(mergers_text)
-    generated = {path for _, _, outputs in generators for path in outputs}
     driver_config = merger_config(mergers)
     wire_mergers(repo, mergers)
     base = plan["base"]
@@ -505,10 +491,6 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         )
         if proc.returncode != 0:
             files = unmerged(repo)
-            regenerated = [f for f in files if f in generated]
-            if regenerated:
-                keep_current_side(repo, regenerated)
-                files = [f for f in files if f not in generated]
             if files:
                 if not keep_conflict:
                     git(repo, "merge", "--abort", check=False)
@@ -532,8 +514,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
                 raise AssemblyError(
                     f"merging {name} failed ({proc.returncode}) before any conflict: {failure_text(proc)}"
                 )
-            # rerere and the generated-output rule resolved and staged every conflict: finish
-            # the merge deterministically.
+            # rerere resolved and staged every conflict: finish the merge deterministically.
             git(repo, "commit", "--no-verify", "-m", message, env=env)
         result_branches.append({**entry, "state": "merged"})
     regenerate_artifacts(repo, generators, env)

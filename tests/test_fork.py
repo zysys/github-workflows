@@ -538,67 +538,41 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
             {"models.txt": "k1\ny\nk3\n"},
         )
 
-    def test_generated_output_conflict_is_resolved_and_regenerated(self) -> None:
+    def test_generator_output_conflict_without_merger_is_reported(self) -> None:
         self.cut_generated_topics()
-        repo, code, report, stderr = self.build("generated-conflict")
+        repo, code, report, _ = self.build("generator-output-conflict")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["status"], "conflict")
+        self.assertEqual(
+            (report["branch"], report["files"]), ("gen/y", ["generated.txt"])
+        )
+        self.assertIn("generated.txt", report["hint"])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_generator_output_conflict_in_mixed_conflict_lists_every_file(
+        self,
+    ) -> None:
+        self.cut_generated_topics(hand_written=True)
+        repo, code, report, _ = self.build("generator-output-mixed")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(
+            (report["branch"], sorted(report["files"])),
+            ("gen/y", ["generated.txt", "hand.txt"]),
+        )
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_merger_keeping_current_side_lets_generator_rewrite_output(self) -> None:
+        self.cut_generated_topics()
+        self.config(".fork/mergers", "generated.txt\ttrue\n")
+        repo, code, report, stderr = self.build("generator-output-kept")
         self.assertEqual(code, 0, stderr)
         self.assertEqual(report["status"], "ok")
-        self.assertEqual(
-            (repo / "generated.txt").read_text(), "base\nx\ny\n"
-        )
+        self.assertEqual((repo / "generated.txt").read_text(), "base\nx\ny\n")
         self.assertEqual(git(repo, "status", "--porcelain"), "")
         self.assertEqual(
             git(repo, "log", "-2", "--format=%s").splitlines(),
             ["chore(fork): regenerate generated artifacts", "fork: merge gen/y"],
         )
-        _, _, rebuilt, _ = self.build("generated-conflict-again")
-        self.assertEqual(rebuilt["head"], report["head"])
-
-    def test_generated_output_conflict_with_source_conflict_reports_only_source(
-        self,
-    ) -> None:
-        self.cut_generated_topics(hand_written=True)
-        repo, code, report, _ = self.build("generated-source-conflict")
-        self.assertEqual(code, fork.EXIT_CONFLICT)
-        self.assertEqual(report["status"], "conflict")
-        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["hand.txt"]))
-        self.assertNotIn("generated.txt", report["hint"])
-        self.assertEqual(git(repo, "status", "--porcelain"), "")
-
-    def test_generated_output_conflict_is_resolved_when_kept_for_fork_resolve(
-        self,
-    ) -> None:
-        self.cut_generated_topics(hand_written=True)
-        repo, code, report, _ = self.build("generated-kept", "--keep-conflict")
-        self.assertEqual(code, fork.EXIT_CONFLICT)
-        self.assertEqual(report["files"], ["hand.txt"])
-        self.assertEqual(git(repo, "diff", "--name-only", "--diff-filter=U"), "hand.txt")
-        self.assertEqual(
-            set(git(repo, "ls-files", "-u").replace("\t", " ").split()[3::4]),
-            {"hand.txt"},
-        )
-        self.assertEqual((repo / "generated.txt").read_text(), "from x\n")
-
-    def test_generated_output_conflict_deleted_by_current_side_is_resolved(
-        self,
-    ) -> None:
-        self.cut_topics(
-            {"generated.txt": "stale\n", "src-0.txt": "base\n"},
-            {"src-x.txt": "x\n"},
-            {"generated.txt": "from y\n"},
-        )
-        git(self.seed, "switch", "-q", self.TOPICS[0])
-        git(self.seed, "rm", "-q", "generated.txt")
-        git(self.seed, "commit", "-q", "-m", "x drops generated")
-        git(self.seed, "push", "-q", str(self.origin), self.TOPICS[0])
-        git(self.seed, "switch", "-q", "main")
-        self.config(
-            ".fork/generators",
-            ".\tcat src-*.txt > generated.txt\tgenerated.txt\n",
-        )
-        repo, code, report, stderr = self.build("generated-deleted")
-        self.assertEqual(code, 0, stderr)
-        self.assertEqual((repo / "generated.txt").read_text(), "base\nx\n")
 
     def test_merger_command_merges_declared_path(self) -> None:
         self.cut_model_topics()
@@ -657,17 +631,16 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
         self.assertEqual(code, fork.EXIT_CONFLICT)
         self.assertEqual(report["files"], ["models.txt"])
 
-    def test_merger_failure_on_a_generated_output_is_resolved_as_generated(
-        self,
-    ) -> None:
+    def test_merger_failure_on_a_generator_output_is_a_conflict(self) -> None:
         self.cut_model_topics()
         self.config(".fork/mergers", "models.txt\texit 1\n")
         self.config(
             ".fork/generators", ".\techo regenerated > models.txt\tmodels.txt\n"
         )
-        repo, code, report, stderr = self.build("merger-generated")
-        self.assertEqual(code, 0, stderr)
-        self.assertEqual((repo / "models.txt").read_text(), "regenerated\n")
+        repo, code, report, _ = self.build("merger-generated")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["models.txt"]))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
 
     def test_malformed_mergers_line_is_refused(self) -> None:
         self.cut_model_topics()
