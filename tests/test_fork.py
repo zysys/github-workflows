@@ -484,6 +484,7 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
     def config(self, path: str, text: str) -> None:
         exists = subprocess.run(
             ["git", "-C", str(self.seed), "rev-parse", "--verify", "-q", "fork"],
+            check=False,
             env=ENV,
             capture_output=True,
         )
