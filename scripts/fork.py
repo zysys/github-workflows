@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,11 @@ from pathlib import Path
 IDENTITY = ("fork-assemble", "fork-assemble@users.noreply.github.com")
 EXIT_CONFLICT = 3
 GENERATORS_PATH = ".fork/generators"
+MERGERS_PATH = ".fork/mergers"
+MERGER_ATTRIBUTES_BEGIN = "# fork-assemble mergers: begin"
+MERGER_ATTRIBUTES_END = "# fork-assemble mergers: end"
+# Characters that would change a gitattributes pattern's meaning or split it.
+MERGER_PATH_UNSAFE = re.compile(r"[\s*?\[\]\\\"!]")
 GENERATORS_COMMIT = "chore(fork): regenerate generated artifacts"
 GENERATOR_TIMEOUT_SECONDS = 3600
 # The same merge on every machine: no hooks, no signing, one conflict style (rerere keys
@@ -96,14 +102,22 @@ def read_branch_list(path: Path) -> list[str]:
     return names
 
 
-def generator_manifest(repo: Path) -> str:
+def config_manifest(repo: Path, manifest_path: str) -> str:
     """Read optional config from origin/fork, never from a carried topic's tree."""
     ref = "refs/remotes/origin/fork"
     if git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).returncode:
         return ""
-    if not out(repo, "ls-tree", "--name-only", ref, "--", GENERATORS_PATH):
+    if not out(repo, "ls-tree", "--name-only", ref, "--", manifest_path):
         return ""
-    return git(repo, "show", f"{ref}:{GENERATORS_PATH}").stdout
+    return git(repo, "show", f"{ref}:{manifest_path}").stdout
+
+
+def generator_manifest(repo: Path) -> str:
+    return config_manifest(repo, GENERATORS_PATH)
+
+
+def merger_manifest(repo: Path) -> str:
+    return config_manifest(repo, MERGERS_PATH)
 
 
 def declared_generators(text: str) -> list[tuple[str, str, list[str]]]:
@@ -135,6 +149,88 @@ def declared_generators(text: str) -> list[tuple[str, str, list[str]]]:
             (str(Path(cwd)), command, [str(Path(path)) for path in paths])
         )
     return generators
+
+
+def declared_mergers(text: str) -> list[tuple[str, str]]:
+    """Tab-separated repository path and shell command. Only whole-line `#` comments are
+    ignored, so a command may contain `#`."""
+    mergers: list[tuple[str, str]] = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        fields = [field.strip() for field in raw.split("\t")]
+        if len(fields) != 2 or not fields[1]:
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: expected a path and a command separated by one tab"
+            )
+        name, command = fields
+        path = Path(name)
+        if (
+            not name
+            or path.is_absolute()
+            or ".." in path.parts
+            or ".git" in path.parts
+            or path == Path(".")
+            or name.endswith("/")
+            or MERGER_PATH_UNSAFE.search(name)
+        ):
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: unsafe repository path {name!r}"
+            )
+        if any(str(path) == known for known, _ in mergers):
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: duplicate merger for {name!r}"
+            )
+        mergers.append((str(path), command))
+    return mergers
+
+
+def merger_config(mergers: list[tuple[str, str]]) -> list[str]:
+    """`git -c` arguments defining one merge driver per merger. Git expands `%` sequences in
+    a driver, so the command's own `%` is escaped; the three placeholders are appended."""
+    config: list[str] = []
+    for number, (_, command) in enumerate(mergers):
+        driver = f"{command.replace('%', '%%')} %O %A %B"
+        config += ["-c", f"merge.fork-merger-{number}.driver={driver}"]
+    return config
+
+
+def wire_mergers(repo: Path, mergers: list[tuple[str, str]]) -> None:
+    """Point each merger's path at its driver in the clone's `info/attributes`, which outranks
+    the tree's `.gitattributes`. Rewrites only the block this function owns."""
+    location = Path(out(repo, "rev-parse", "--git-path", "info/attributes"))
+    attributes = location if location.is_absolute() else repo / location
+    current = attributes.read_text(encoding="utf-8") if attributes.exists() else ""
+    block = re.compile(
+        rf"{re.escape(MERGER_ATTRIBUTES_BEGIN)}\n.*?{re.escape(MERGER_ATTRIBUTES_END)}\n",
+        re.DOTALL,
+    )
+    kept = block.sub("", current)
+    if mergers:
+        if kept and not kept.endswith("\n"):
+            kept += "\n"
+        lines = [MERGER_ATTRIBUTES_BEGIN]
+        lines += [
+            f"/{path} merge=fork-merger-{number}"
+            for number, (path, _) in enumerate(mergers)
+        ]
+        kept += "\n".join([*lines, MERGER_ATTRIBUTES_END]) + "\n"
+    if kept != current:
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text(kept, encoding="utf-8")
+
+
+def keep_current_side(repo: Path, paths: list[str]) -> None:
+    """Resolve conflicted generated outputs to this side (they are regenerated after the last
+    merge). A path this side deleted has no current stage: stay deleted."""
+    for path in paths:
+        spec = f":(literal){path}"
+        stages = out(repo, "ls-files", "-u", "--", spec).splitlines()
+        if any(line.split("\t")[0].split()[2] == "2" for line in stages):
+            git(repo, "checkout", "--ours", "--", spec)
+            git(repo, "add", "-f", "--", spec)
+        else:
+            git(repo, "rm", "-q", "-f", "--", spec)
 
 
 def regenerate_artifacts(
@@ -329,6 +425,7 @@ def resolve_plan(repo: Path, base_branch: str, branches: list[str]) -> dict:
         "base": base,
         "branches": resolved,
         "generators": generator_manifest(repo),
+        "mergers": merger_manifest(repo),
     }
 
 
@@ -354,6 +451,11 @@ def unmerged(repo: Path) -> list[str]:
 def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
     manifest = plan.get("generators", "")
     generators = declared_generators(manifest)
+    mergers_text = plan.get("mergers", "")
+    mergers = declared_mergers(mergers_text)
+    generated = {path for _, _, outputs in generators for path in outputs}
+    driver_config = merger_config(mergers)
+    wire_mergers(repo, mergers)
     base = plan["base"]
     env = merge_env(repo, base)
     git(repo, "checkout", "--quiet", "--detach", base)
@@ -391,6 +493,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         message = f"fork: merge {name}"
         proc = git(
             repo,
+            *driver_config,
             "merge",
             "--no-ff",
             "--no-edit",
@@ -402,6 +505,10 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         )
         if proc.returncode != 0:
             files = unmerged(repo)
+            regenerated = [f for f in files if f in generated]
+            if regenerated:
+                keep_current_side(repo, regenerated)
+                files = [f for f in files if f not in generated]
             if files:
                 if not keep_conflict:
                     git(repo, "merge", "--abort", check=False)
@@ -425,7 +532,8 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
                 raise AssemblyError(
                     f"merging {name} failed ({proc.returncode}) before any conflict: {failure_text(proc)}"
                 )
-            # rerere resolved and staged every conflict: finish the merge deterministically.
+            # rerere and the generated-output rule resolved and staged every conflict: finish
+            # the merge deterministically.
             git(repo, "commit", "--no-verify", "-m", message, env=env)
         result_branches.append({**entry, "state": "merged"})
     regenerate_artifacts(repo, generators, env)
@@ -439,6 +547,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         "branches": result_branches,
         "warnings": warnings,
         "generators": manifest,
+        "mergers": mergers_text,
     }
 
 

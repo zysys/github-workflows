@@ -177,6 +177,35 @@ declared and the assembled root contains `bun.lock`, the assembler runs
 Lifecycle scripts stay disabled so a prepare-time generated-artifact check cannot
 run before regeneration. Other ecosystems keep their existing command setup.
 
+When a topic merge stops with conflicts and **every** unmerged path is a declared
+generator output, the assembler keeps the current side of each such path, stages
+it and completes the merge; the outputs are regenerated after the last merge as
+usual. A conflict that includes any other path still stops, and its `files` and
+hint list only the non-generated paths (with `--keep-conflict` the generated
+paths are already resolved and staged).
+
+#### Per-path mergers
+
+Optional `.fork/mergers` on the config branch (read from `origin/fork` and
+captured in `plan.json` as `mergers`, like generators) declares a merge command
+for a file that git cannot merge by itself. Records are tab-separated, with
+`#` comment lines and blank lines ignored:
+
+```text
+path<TAB>shell command
+```
+
+When a topic merge needs a three-way content merge of `path`, the assembler runs
+the command from the repository root with three appended arguments: the base,
+current and incoming files (git's `%O %A %B`). The command writes the merged
+result to the current file and exits 0; a non-zero exit is an ordinary conflict
+on that path (resolved as above if the path is also a generator output). The
+command runs in a clone with no dependencies installed, so it must run without
+an install step. Paths follow the generator path rules and may not contain
+whitespace or glob characters; one merger per path. The assembler wires mergers
+as merge drivers through the clone's `info/attributes`, which outranks the
+tree's `.gitattributes`.
+
 For oh-my-pi, the example declaration is (the separators below are tabs):
 
 ```text
