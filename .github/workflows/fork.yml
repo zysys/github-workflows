@@ -313,6 +313,7 @@ jobs:
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --plan plan.json --rr-cache config/.fork/rr-cache --out rebuilt.json > /dev/null
@@ -376,6 +377,7 @@ jobs:
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --plan plan.json --rr-cache config/.fork/rr-cache --out rebuilt.json > /dev/null

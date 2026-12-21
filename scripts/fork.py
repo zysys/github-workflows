@@ -355,7 +355,15 @@ def fetch(repo: Path, base_branch: str, branches: list[str]) -> None:
     refspecs = [
         f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in [base_branch, *branches]
     ]
-    git(repo, "fetch", "--quiet", "--no-tags", "origin", *refspecs)
+    git(
+        repo,
+        *quarantine_policy().origin_auth(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "origin",
+        *refspecs,
+    )
 
 
 def ensure_commit(repo: Path, sha: str) -> None:

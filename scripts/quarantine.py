@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import time
@@ -29,6 +30,20 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     if check and proc.returncode:
         raise AssemblyError(f"git {' '.join(args)}: {failure_text(proc)}")
     return proc
+
+
+def origin_auth() -> list[str]:
+    """`git -c` arguments that authenticate fetches from the repository's own origin.
+
+    The workflow checks every clone out with `persist-credentials: false`, so a private
+    repository's `origin` would refuse an anonymous fetch. The token comes from the
+    environment (`GH_TOKEN`) and is used only for origin fetches, never for upstream.
+    """
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        return []
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
 
 
 def out(repo: Path, *args: str) -> str:
@@ -175,7 +190,15 @@ def sync(repo: Path, github_repo: str, mirror: str, upstream: str = "") -> dict:
     current = gh(
         "api", f"repos/{github_repo}/git/ref/heads/{mirror}", "--jq", ".object.sha"
     )
-    git(repo, "fetch", "--quiet", "--no-tags", "origin", f"refs/heads/{mirror}")
+    git(
+        repo,
+        *origin_auth(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "origin",
+        f"refs/heads/{mirror}",
+    )
     if (
         git(repo, "merge-base", "--is-ancestor", current, tip, check=False).returncode
         != 0
