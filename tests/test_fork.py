@@ -484,6 +484,7 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
     def config(self, path: str, text: str) -> None:
         exists = subprocess.run(
             ["git", "-C", str(self.seed), "rev-parse", "--verify", "-q", "fork"],
+            check=False,
             env=ENV,
             capture_output=True,
         )
@@ -886,6 +887,19 @@ class QuarantineTest(ForkAssembleTest):
         ):
             quarantine.sync(repo, "o/fork", "main")
         self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
+
+    def test_origin_fetch_is_authenticated_only_when_a_token_is_present(self) -> None:
+        with patch.dict(os.environ, {"GH_TOKEN": ""}):
+            self.assertEqual(quarantine.origin_auth(), [])
+        with patch.dict(os.environ, {"GH_TOKEN": "tok"}):
+            self.assertEqual(
+                quarantine.origin_auth(),
+                [
+                    "-c",
+                    ("http.https://github.com/.extraheader=AUTHORIZATION: basic "
+                    "eC1hY2Nlc3MtdG9rZW46dG9r"),
+                ],
+            )
 
     def test_explicit_upstream_syncs_a_repo_with_no_fork_parent(self) -> None:
         repo = self.clone("explicit-upstream")
