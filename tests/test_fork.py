@@ -473,6 +473,223 @@ class ForkGeneratorsTest(ForkAssembleTest):
         self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
 
 
+class ForkGeneratedConflictTest(ForkGeneratorsTest):
+    """Two topics that rewrite the same generated file, or one file a merger owns."""
+
+    TOPICS = ("gen/x", "gen/y")
+    MERGE_BOTH = (
+        "sh -c 'cat \"$2\" \"$3\" | sort -u > \"$2.merged\" && mv \"$2.merged\" \"$2\"' merger"
+    )
+
+    def config(self, path: str, text: str) -> None:
+        exists = subprocess.run(
+            ["git", "-C", str(self.seed), "rev-parse", "--verify", "-q", "fork"],
+            env=ENV,
+            capture_output=True,
+        )
+        if exists.returncode:
+            git(self.seed, "switch", "-q", "-c", "fork")
+        else:
+            git(self.seed, "switch", "-q", "fork")
+        commit(self.seed, {path: text}, f"declare {path}")
+        git(self.seed, "push", "-q", str(self.origin), "fork")
+        git(self.seed, "switch", "-q", "main")
+
+    def cut_topics(
+        self, base: dict[str, str], x: dict[str, str], y: dict[str, str]
+    ) -> None:
+        commit(self.seed, base, "upstream generated base")
+        for topic, files in zip(self.TOPICS, (x, y)):
+            git(self.seed, "switch", "-q", "-c", topic)
+            commit(self.seed, files, f"{topic} edits")
+            git(self.seed, "switch", "-q", "main")
+        git(self.seed, "push", "-q", str(self.origin), "main", *self.TOPICS)
+
+    def build(self, name: str, *extra: str) -> tuple[Path, int, dict, str]:
+        repo = self.clone(name)
+        code, report, stderr = self.generate(
+            repo, "--branches", str(self.topic_branches()), *extra
+        )
+        return repo, code, report, stderr
+
+    def topic_branches(self) -> Path:
+        path = self.tmp / "topic-branches"
+        path.write_text("\n".join(self.TOPICS) + "\n", encoding="utf-8")
+        return path
+
+    def cut_generated_topics(self, hand_written: bool = False) -> None:
+        base = {"generated.txt": "stale\n", "src-0.txt": "base\n"}
+        x = {"generated.txt": "from x\n", "src-x.txt": "x\n"}
+        y = {"generated.txt": "from y\n", "src-y.txt": "y\n"}
+        if hand_written:
+            base["hand.txt"] = "hand\n"
+            x["hand.txt"] = "hand x\n"
+            y["hand.txt"] = "hand y\n"
+        self.cut_topics(base, x, y)
+        self.config(
+            ".fork/generators",
+            ".\tcat src-*.txt > generated.txt\tgenerated.txt\n",
+        )
+
+    def cut_model_topics(self) -> None:
+        self.cut_topics(
+            {"models.txt": "k1\nk2\nk3\n", ".gitattributes": "models.txt binary merge\n"},
+            {"models.txt": "k1\nx\nk3\n"},
+            {"models.txt": "k1\ny\nk3\n"},
+        )
+
+    def test_generated_output_conflict_is_resolved_and_regenerated(self) -> None:
+        self.cut_generated_topics()
+        repo, code, report, stderr = self.build("generated-conflict")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(
+            (repo / "generated.txt").read_text(), "base\nx\ny\n"
+        )
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertEqual(
+            git(repo, "log", "-2", "--format=%s").splitlines(),
+            ["chore(fork): regenerate generated artifacts", "fork: merge gen/y"],
+        )
+        _, _, rebuilt, _ = self.build("generated-conflict-again")
+        self.assertEqual(rebuilt["head"], report["head"])
+
+    def test_generated_output_conflict_with_source_conflict_reports_only_source(
+        self,
+    ) -> None:
+        self.cut_generated_topics(hand_written=True)
+        repo, code, report, _ = self.build("generated-source-conflict")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["status"], "conflict")
+        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["hand.txt"]))
+        self.assertNotIn("generated.txt", report["hint"])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_generated_output_conflict_is_resolved_when_kept_for_fork_resolve(
+        self,
+    ) -> None:
+        self.cut_generated_topics(hand_written=True)
+        repo, code, report, _ = self.build("generated-kept", "--keep-conflict")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["files"], ["hand.txt"])
+        self.assertEqual(git(repo, "diff", "--name-only", "--diff-filter=U"), "hand.txt")
+        self.assertEqual(
+            set(git(repo, "ls-files", "-u").replace("\t", " ").split()[3::4]),
+            {"hand.txt"},
+        )
+        self.assertEqual((repo / "generated.txt").read_text(), "from x\n")
+
+    def test_generated_output_conflict_deleted_by_current_side_is_resolved(
+        self,
+    ) -> None:
+        self.cut_topics(
+            {"generated.txt": "stale\n", "src-0.txt": "base\n"},
+            {"src-x.txt": "x\n"},
+            {"generated.txt": "from y\n"},
+        )
+        git(self.seed, "switch", "-q", self.TOPICS[0])
+        git(self.seed, "rm", "-q", "generated.txt")
+        git(self.seed, "commit", "-q", "-m", "x drops generated")
+        git(self.seed, "push", "-q", str(self.origin), self.TOPICS[0])
+        git(self.seed, "switch", "-q", "main")
+        self.config(
+            ".fork/generators",
+            ".\tcat src-*.txt > generated.txt\tgenerated.txt\n",
+        )
+        repo, code, report, stderr = self.build("generated-deleted")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual((repo / "generated.txt").read_text(), "base\nx\n")
+
+    def test_merger_command_merges_declared_path(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"# models\nmodels.txt\t{self.MERGE_BOTH}\n")
+        repo, code, report, stderr = self.build("merger")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual((repo / "models.txt").read_text(), "k1\nk3\nx\ny\n")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_merger_wiring_preserves_attributes_and_is_idempotent(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        repo = self.clone("merger-wiring")
+        attributes = repo / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("*.keep -text\n", encoding="utf-8")
+        branches = self.topic_branches()
+        for _ in range(2):
+            code, _, stderr = self.generate(repo, "--branches", str(branches))
+            self.assertEqual(code, 0, stderr)
+        text = attributes.read_text(encoding="utf-8")
+        self.assertIn("*.keep -text\n", text)
+        self.assertEqual(text.count("merge=fork-merger-"), 1)
+
+    def test_merger_failure_reports_conflict(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        repo, code, report, _ = self.build("merger-fails")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["models.txt"]))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_saved_plan_pins_mergers_across_config_changes(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        _, code, planned, stderr = self.build("plan-mergers")
+        self.assertEqual(code, 0, stderr)
+        saved = self.tmp / "mergers-plan.json"
+        saved.write_text(json.dumps(planned))
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        rebuilt, code, report, stderr = self.build("replay-mergers", "--plan", str(saved))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["head"], planned["head"])
+        self.assertEqual((rebuilt / "models.txt").read_text(), "k1\nk3\nx\ny\n")
+
+    def test_plan_without_mergers_key_means_no_mergers(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        _, code, planned, _ = self.build("plan-no-key")
+        self.assertEqual(code, 0)
+        del planned["mergers"]
+        saved = self.tmp / "no-mergers-plan.json"
+        saved.write_text(json.dumps(planned))
+        _, code, report, _ = self.build("replay-no-key", "--plan", str(saved))
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["files"], ["models.txt"])
+
+    def test_merger_failure_on_a_generated_output_is_resolved_as_generated(
+        self,
+    ) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        self.config(
+            ".fork/generators", ".\techo regenerated > models.txt\tmodels.txt\n"
+        )
+        repo, code, report, stderr = self.build("merger-generated")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual((repo / "models.txt").read_text(), "regenerated\n")
+
+    def test_malformed_mergers_line_is_refused(self) -> None:
+        self.cut_model_topics()
+        for record in [
+            "models.txt",
+            "\techo x",
+            "models.txt\t",
+            "/tmp/models.txt\techo x",
+            "../models.txt\techo x",
+            "parent/../models.txt\techo x",
+            ".git/config\techo x",
+            "models.txt\techo x\textra",
+            "*.txt\techo x",
+            "dir/\techo x",
+        ]:
+            with self.subTest(record=record):
+                self.config(".fork/mergers", "# comment\n" + record + "\n")
+                _, code, _, stderr = self.build(f"bad-mergers-{abs(hash(record))}")
+                self.assertEqual(code, fork.EXIT_USAGE)
+                self.assertIn(".fork/mergers:2", stderr)
+
+
 class PlannedBaseFetchTest(ForkAssembleTest):
     def test_replay_fetches_a_planned_base_the_mirror_clone_lacks(self) -> None:
         git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
