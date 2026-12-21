@@ -177,13 +177,14 @@ declared and the assembled root contains `bun.lock`, the assembler runs
 Lifecycle scripts stay disabled so a prepare-time generated-artifact check cannot
 run before regeneration. Other ecosystems keep their existing command setup.
 
-When a topic merge stops with conflicts and **every** unmerged path is a declared
-generator output, the assembler keeps the current side of each such path, stages
-it and completes the merge; the outputs are regenerated after the last merge as
-usual. A conflict that includes any other path still stops, and its `files` and
-hint list only the non-generated paths (with `--keep-conflict` the generated
-paths are already resolved and staged).
-
+A path listed in `.fork/generators` gets no conflict handling unless
+`.fork/mergers` names it: when a topic conflicts in a declared generator output,
+the build stops and reports that path like any other conflict. Generated
+outputs are not assumed to be regenerable, since a declared output can be a
+hand-written file that a formatter rewrites. To let a fully regenerated output
+never conflict, declare a merger for it that keeps the current side, for
+example the command `true`; the generator then rewrites the file after the last
+merge, as usual.
 #### Per-path mergers
 
 Optional `.fork/mergers` on the config branch (read from `origin/fork` and
@@ -199,7 +200,7 @@ When a topic merge needs a three-way content merge of `path`, the assembler runs
 the command from the repository root with three appended arguments: the base,
 current and incoming files (git's `%O %A %B`). The command writes the merged
 result to the current file and exits 0; a non-zero exit is an ordinary conflict
-on that path (resolved as above if the path is also a generator output). The
+on that path, including when the path is also a generator output. The
 command runs in a clone with no dependencies installed, so it must run without
 an install step. Paths follow the generator path rules and may not contain
 whitespace or glob characters; one merger per path. The assembler wires mergers
