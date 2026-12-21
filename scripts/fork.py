@@ -478,7 +478,9 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    result = quarantine_policy().sync(Path(args.repo), args.github_repo, args.mirror)
+    result = quarantine_policy().sync(
+        Path(args.repo), args.github_repo, args.mirror, args.upstream
+    )
     print(json.dumps(result))
     if result.get("action") == "deferred":
         print(
@@ -529,6 +531,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--repo", required=True)
     s.add_argument("--github-repo", required=True)
     s.add_argument("--mirror", required=True)
+    s.add_argument(
+        "--upstream",
+        default="",
+        help="upstream owner/repo for a repo that is not a GitHub fork (private mods); default: the fork parent",
+    )
     s.set_defaults(func=cmd_sync)
     args = parser.parse_args(argv)
     try:

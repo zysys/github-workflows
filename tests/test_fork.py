@@ -657,6 +657,33 @@ class QuarantineTest(ForkAssembleTest):
             quarantine.sync(repo, "o/fork", "main")
         self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
 
+    def test_explicit_upstream_syncs_a_repo_with_no_fork_parent(self) -> None:
+        repo = self.clone("explicit-upstream")
+        base = git(repo, "rev-parse", "HEAD")
+        eligible = git(repo, "rev-parse", "origin/feat/a")
+        ref = "refs/heads/main"
+        git(self.origin, "update-ref", ref, base)
+
+        def answer(*args: str) -> str:
+            if args[:3] == ("api", "--method", "PATCH"):
+                git(self.origin, "update-ref", ref, eligible, base)
+                return ""
+            if args[1].endswith("/git/ref/heads/main"):
+                return base
+            self.fail(f"parent lookup must be skipped: {args}")
+
+        with (
+            patch.object(quarantine, "gh", side_effect=answer),
+            patch.object(
+                quarantine, "observe_upstream", return_value=(eligible, {})
+            ) as observed,
+            patch.object(quarantine, "eligible_commit", return_value=eligible),
+        ):
+            result = quarantine.sync(repo, "o/mod", "main", "example/upstream")
+        observed.assert_called_once_with(repo, "example/upstream")
+        self.assertEqual(result["action"], "fast_forward")
+        self.assertEqual(git(self.origin, "rev-parse", ref), eligible)
+
     def test_carry_cannot_import_quarantined_upstream(self) -> None:
         repo = self.clone("carry-age")
         base = git(repo, "rev-parse", "HEAD")
