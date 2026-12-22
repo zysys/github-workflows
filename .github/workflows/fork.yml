@@ -10,7 +10,8 @@ name: fork
 #   plan     merge main + each listed branch (rerere replays recorded resolutions)
 #            and record the merge. A conflict stops here: nothing is built.
 #   check    re-create that merge and run the fork's `check` command. It starts
-#            beside the builds; a red check publishes nothing.
+#            before the builds, so a red check schedules no build runner and
+#            publishes nothing.
 #   build    re-create the identical merge on each target runner, build, run
 #            `smoke` against the built binary, tar it.
 #   release  publish a PRERELEASE (mise never installs prereleases as `latest`).
@@ -330,7 +331,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: plan
+    needs: [plan, check]
     if: needs.plan.outputs.skip != 'true'
     strategy:
       fail-fast: true

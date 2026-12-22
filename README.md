@@ -139,7 +139,7 @@ Builds and ships a customized fork of someone else's CLI, in any language, so `m
 - The default branch `fork` holds only this caller, `.fork/branches` (the topic branches to carry, in merge order), optional `.fork/generators`, and `.fork/rr-cache` (recorded conflict resolutions, replayed with `git rerere`).
 - Each customization is a topic branch cut from the mirror, so it is also a clean upstream pull request.
 
-A run fast-forwards the mirror, merges the mirror plus every listed branch (`scripts/fork.py assemble`, deterministic), then runs `check` on that merged tree beside each target build, publishes a **prerelease**, installs that exact tag with `mise` on each target and runs `smoke`, then promotes it to latest. A conflict, a red check or a failed install stops the run before machines see anything: `mise` never installs a prerelease as `latest`. A run whose merge equals the latest release's `build_commit:` is skipped unless `force` is set.
+A run fast-forwards the mirror, merges the mirror plus every listed branch (`scripts/fork.py assemble`, deterministic), then runs `check` on that merged tree before any target build starts, publishes a **prerelease**, installs that exact tag with `mise` on each target and runs `smoke`, then promotes it to latest. A conflict, a red check or a failed install stops the run before machines see anything: `mise` never installs a prerelease as `latest`. A run whose merge equals the latest release's `build_commit:` is skipped unless `force` is set.
 
 The local `fork` tool (`~/.omp/agent/tools/fork`) writes the caller, lands topic branches, records conflict resolutions and fast-forwards every mirror daily.
 
