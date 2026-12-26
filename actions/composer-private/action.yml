@@ -1,0 +1,72 @@
+name: composer-private
+description: >-
+  Run `composer install --no-dev` against private zysys packages using a
+  short-lived GitHub App installation token. The token lives only in this
+  step's environment; nothing is written to disk or the install tree.
+
+inputs:
+  app-id:
+    description: ID of the GitHub App with Contents:read on the package repos (vars.ZYSYS_PACKAGES_APP_ID).
+    required: true
+  private-key:
+    description: Private key of that App (secrets.ZYSYS_PACKAGES_APP_KEY).
+    required: true
+  repositories:
+    description: Newline- or comma-separated package repo names (no owner) to grant, e.g. `ui-kit`.
+    required: true
+  owner:
+    description: Organisation that owns the packages and has the App installed.
+    required: false
+    default: zysys
+  working-directory:
+    description: Directory containing the composer manifest.
+    required: false
+    default: .
+  composer-file:
+    description: Composer manifest file name, relative to working-directory.
+    required: false
+    default: composer.json
+  composer-args:
+    description: Extra arguments for `composer install`.
+    required: false
+    default: --no-dev --no-interaction --no-progress --optimize-autoloader
+
+runs:
+  using: composite
+  steps:
+    - name: Require App credentials
+      shell: bash
+      env:
+        APP_ID: ${{ inputs.app-id }}
+        PRIVATE_KEY: ${{ inputs.private-key }}
+        REPOSITORIES: ${{ inputs.repositories }}
+      run: |
+        missing=""
+        [ -n "$APP_ID" ] || missing="$missing app-id (vars.ZYSYS_PACKAGES_APP_ID)"
+        [ -n "$PRIVATE_KEY" ] || missing="$missing private-key (secrets.ZYSYS_PACKAGES_APP_KEY)"
+        [ -n "$REPOSITORIES" ] || missing="$missing repositories"
+        if [ -n "$missing" ]; then
+          echo "::error::composer-private is missing:$missing. Set them on this repo; see actions/composer-private/README.md in zysys/github-workflows."
+          exit 4
+        fi
+
+    - name: Mint package-read token
+      id: token
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: ${{ inputs.owner }}
+        repositories: ${{ inputs.repositories }}
+        permission-contents: read
+
+    - name: composer install
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        COMPOSER: ${{ inputs.composer-file }}
+        COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ steps.token.outputs.token }}"}}'
+        COMPOSER_ARGS: ${{ inputs.composer-args }}
+      run: |
+        # shellcheck disable=SC2086 # COMPOSER_ARGS is an intentional word list
+        composer install $COMPOSER_ARGS
