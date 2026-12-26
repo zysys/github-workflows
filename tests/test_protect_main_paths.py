@@ -66,9 +66,7 @@ class ProtectMainPathsTest(unittest.TestCase):
                 "docs/**/*.md",
             ],
         )
-        self.assertTrue(
-            path_matches_any(".fork/branches", patterns)
-        )
+        self.assertTrue(path_matches_any(".fork/branches", patterns))
         self.assertTrue(path_matches_any(".fork/rr-cache/entry", patterns))
         self.assertTrue(path_matches_any(".github/workflows/fork.yml", patterns))
         self.assertTrue(path_matches_any("docs/guide.md", patterns))
@@ -107,9 +105,7 @@ class ProtectMainPathsTest(unittest.TestCase):
             )
             self.assertTrue(res.ok)
             self.assertEqual(res.violations, [])
-            self.assertEqual(
-                res.allowed_files, [".fork/branches"]
-            )
+            self.assertEqual(res.allowed_files, [".fork/branches"])
             md = render_markdown_report(res, repository="zachbornheimer/oh-my-pi")
             self.assertIn(COMMENT_MARKER, md)
             self.assertIn("Protected branch check passed", md)
