@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -964,6 +965,134 @@ class QuarantineTest(ForkAssembleTest):
         self.assertEqual(git(repo, "rev-parse", "origin/main"), newer)
         # A backdated descendant cannot erase a recent ancestor's grace period.
         self.assertEqual(quarantine.eligible_commit(repo, newer, graph, cutoff), base)
+
+
+class ForkSymbolCheckTest(ForkAssembleTest):
+    def test_rr_cache_postimage_with_absent_symbol_is_refused_before_assembly(self) -> None:
+        git(self.seed, "switch", "-q", "main")
+        commit(
+            self.seed,
+            {
+                "lib.ts": "export const presentSymbol = 1;\n",
+                "mod.ts": 'export const value = "base";\n',
+            },
+            "add code",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "main")
+        branches = self.branches_file("feat/sym-b", "feat/sym-c")
+        git(self.seed, "switch", "-q", "-c", "feat/sym-b")
+        commit(self.seed, {"mod.ts": 'export const value = "b";\n'}, "b")
+        git(self.seed, "push", "-q", str(self.origin), "feat/sym-b")
+        git(self.seed, "switch", "-q", "main")
+        git(self.seed, "switch", "-q", "-c", "feat/sym-c")
+        commit(self.seed, {"mod.ts": 'export const value = "c";\n'}, "c")
+        git(self.seed, "push", "-q", str(self.origin), "feat/sym-c")
+        git(self.seed, "switch", "-q", "main")
+
+        work = self.clone("resolve-sym")
+        code, _ = self.assemble(
+            work, "--branches", str(branches), "--keep-conflict"
+        )
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        resolved = (
+            'import { presentSymbol } from "./lib";\n'
+            'export const value = "b" + presentSymbol;\n'
+        )
+        (work / "mod.ts").write_text(resolved, encoding="utf-8")
+        cache = self.tmp / "rr-cache"
+        self.assertEqual(
+            fork.main(["record", "--repo", str(work), "--rr-cache", str(cache)]), 0
+        )
+        self.assertTrue(list(cache.glob("*/postimage*")))
+
+        # Negative control: every symbol the postimage references exists on main.
+        ok = self.clone("replay-sym-ok")
+        code, replay = self.assemble(
+            ok, "--branches", str(branches), "--rr-cache", str(cache)
+        )
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(git(ok, "show", f"{replay['head']}:mod.ts"), resolved.strip())
+
+        bad_cache = self.tmp / "rr-cache-bad"
+        shutil.copytree(cache, bad_cache)
+        for postimage in bad_cache.glob("*/postimage*"):
+            postimage.write_text(
+                'import { presentSymbol, absentSymbol } from "./lib";\n'
+                "export const value = absentSymbol;\n",
+                encoding="utf-8",
+            )
+        bad = self.clone("replay-sym-bad")
+        head_before = git(bad, "rev-parse", "HEAD")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(bad),
+                    "--fetch",
+                    "--branches",
+                    str(branches),
+                    "--rr-cache",
+                    str(bad_cache),
+                ]
+            )
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("absentSymbol", stderr.getvalue())
+        self.assertEqual(git(bad, "rev-parse", "HEAD"), head_before)
+
+    def test_carried_branch_import_of_symbol_removed_on_main_is_refused(self) -> None:
+        git(self.seed, "switch", "-q", "main")
+        commit(
+            self.seed,
+            {"lib.ts": "export const removedSymbol = 1;\nexport const keptSymbol = 2;\n"},
+            "add lib",
+        )
+        git(self.seed, "switch", "-q", "-c", "feat/stale")
+        commit(
+            self.seed,
+            {
+                "use.ts": 'import { removedSymbol } from "./lib";\n'
+                "export const value = removedSymbol;\n"
+            },
+            "use removed",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "feat/stale")
+        git(self.seed, "switch", "-q", "main")
+        commit(self.seed, {"lib.ts": "export const keptSymbol = 2;\n"}, "remove symbol")
+        git(self.seed, "push", "-q", str(self.origin), "main")
+
+        stale = self.clone("stale-import")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(stale),
+                    "--fetch",
+                    "--branches",
+                    str(self.branches_file("feat/stale")),
+                ]
+            )
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("removedSymbol", stderr.getvalue())
+
+        git(self.seed, "switch", "-q", "-c", "feat/fresh")
+        commit(
+            self.seed,
+            {
+                "fresh.ts": 'import { keptSymbol } from "./lib";\n'
+                "export const value = keptSymbol;\n"
+            },
+            "use kept",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "feat/fresh")
+        fresh = self.clone("fresh-import")
+        code, result = self.assemble(
+            fresh, "--branches", str(self.branches_file("feat/fresh"))
+        )
+        self.assertEqual(code, 0, result)
 
 
 if __name__ == "__main__":
