@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +34,11 @@ from pathlib import Path
 IDENTITY = ("fork-assemble", "fork-assemble@users.noreply.github.com")
 EXIT_CONFLICT = 3
 GENERATORS_PATH = ".fork/generators"
+MERGERS_PATH = ".fork/mergers"
+MERGER_ATTRIBUTES_BEGIN = "# fork-assemble mergers: begin"
+MERGER_ATTRIBUTES_END = "# fork-assemble mergers: end"
+# Characters that would change a gitattributes pattern's meaning or split it.
+MERGER_PATH_UNSAFE = re.compile(r"[\s*?\[\]\\\"!]")
 GENERATORS_COMMIT = "chore(fork): regenerate generated artifacts"
 GENERATOR_TIMEOUT_SECONDS = 3600
 # The same merge on every machine: no hooks, no signing, one conflict style (rerere keys
@@ -96,14 +103,22 @@ def read_branch_list(path: Path) -> list[str]:
     return names
 
 
-def generator_manifest(repo: Path) -> str:
+def config_manifest(repo: Path, manifest_path: str) -> str:
     """Read optional config from origin/fork, never from a carried topic's tree."""
     ref = "refs/remotes/origin/fork"
     if git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).returncode:
         return ""
-    if not out(repo, "ls-tree", "--name-only", ref, "--", GENERATORS_PATH):
+    if not out(repo, "ls-tree", "--name-only", ref, "--", manifest_path):
         return ""
-    return git(repo, "show", f"{ref}:{GENERATORS_PATH}").stdout
+    return git(repo, "show", f"{ref}:{manifest_path}").stdout
+
+
+def generator_manifest(repo: Path) -> str:
+    return config_manifest(repo, GENERATORS_PATH)
+
+
+def merger_manifest(repo: Path) -> str:
+    return config_manifest(repo, MERGERS_PATH)
 
 
 def declared_generators(text: str) -> list[tuple[str, str, list[str]]]:
@@ -135,6 +150,75 @@ def declared_generators(text: str) -> list[tuple[str, str, list[str]]]:
             (str(Path(cwd)), command, [str(Path(path)) for path in paths])
         )
     return generators
+
+
+def declared_mergers(text: str) -> list[tuple[str, str]]:
+    """Tab-separated repository path and shell command. Only whole-line `#` comments are
+    ignored, so a command may contain `#`."""
+    mergers: list[tuple[str, str]] = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        fields = [field.strip() for field in raw.split("\t")]
+        if len(fields) != 2 or not fields[1]:
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: expected a path and a command separated by one tab"
+            )
+        name, command = fields
+        path = Path(name)
+        if (
+            not name
+            or path.is_absolute()
+            or ".." in path.parts
+            or ".git" in path.parts
+            or path == Path(".")
+            or name.endswith("/")
+            or MERGER_PATH_UNSAFE.search(name)
+        ):
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: unsafe repository path {name!r}"
+            )
+        if any(str(path) == known for known, _ in mergers):
+            raise AssemblyError(
+                f"{MERGERS_PATH}:{number}: duplicate merger for {name!r}"
+            )
+        mergers.append((str(path), command))
+    return mergers
+
+
+def merger_config(mergers: list[tuple[str, str]]) -> list[str]:
+    """`git -c` arguments defining one merge driver per merger. Git expands `%` sequences in
+    a driver, so the command's own `%` is escaped; the three placeholders are appended."""
+    config: list[str] = []
+    for number, (_, command) in enumerate(mergers):
+        driver = f"{command.replace('%', '%%')} %O %A %B"
+        config += ["-c", f"merge.fork-merger-{number}.driver={driver}"]
+    return config
+
+
+def wire_mergers(repo: Path, mergers: list[tuple[str, str]]) -> None:
+    """Point each merger's path at its driver in the clone's `info/attributes`, which outranks
+    the tree's `.gitattributes`. Rewrites only the block this function owns."""
+    location = Path(out(repo, "rev-parse", "--git-path", "info/attributes"))
+    attributes = location if location.is_absolute() else repo / location
+    current = attributes.read_text(encoding="utf-8") if attributes.exists() else ""
+    block = re.compile(
+        rf"{re.escape(MERGER_ATTRIBUTES_BEGIN)}\n.*?{re.escape(MERGER_ATTRIBUTES_END)}\n",
+        re.DOTALL,
+    )
+    kept = block.sub("", current)
+    if mergers:
+        if kept and not kept.endswith("\n"):
+            kept += "\n"
+        lines = [MERGER_ATTRIBUTES_BEGIN]
+        lines += [
+            f"/{path} merge=fork-merger-{number}"
+            for number, (path, _) in enumerate(mergers)
+        ]
+        kept += "\n".join([*lines, MERGER_ATTRIBUTES_END]) + "\n"
+    if kept != current:
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text(kept, encoding="utf-8")
 
 
 def regenerate_artifacts(
@@ -272,7 +356,15 @@ def fetch(repo: Path, base_branch: str, branches: list[str]) -> None:
     refspecs = [
         f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in [base_branch, *branches]
     ]
-    git(repo, "fetch", "--quiet", "--no-tags", "origin", *refspecs)
+    git(
+        repo,
+        *quarantine_policy().origin_auth(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "origin",
+        *refspecs,
+    )
 
 
 def ensure_commit(repo: Path, sha: str) -> None:
@@ -298,6 +390,225 @@ def quarantine_policy():
         import quarantine
     return quarantine
 
+
+SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+IDENTIFIER = re.compile(r"^[A-Za-z_$][\w$]*$")
+IMPORT_STATEMENT = re.compile(
+    r'''^[ \t]*import\s+(?:type\s+)?(?P<clause>\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*))?)\s+from\s+["'](?P<specifier>[^"']+)["']''',
+    re.MULTILINE | re.DOTALL,
+)
+REEXPORT_STATEMENT = re.compile(
+    r'''^[ \t]*export\s+(?:type\s+)?(?P<clause>\{[^}]*\})\s+from\s+["'](?P<specifier>[^"']+)["']''',
+    re.MULTILINE | re.DOTALL,
+)
+EXPORT_DECLARATION = re.compile(
+    r"\bexport\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const|let|var|function\s*\*?|class|interface|type|enum|namespace|module)\s+([A-Za-z_$][\w$]*)"
+)
+EXPORT_LIST = re.compile(r"\bexport\s+(?:type\s+)?\{([^}]*)\}")
+
+
+def _listed_imports(block: str) -> list[str]:
+    names: list[str] = []
+    for raw in block.split(","):
+        item = raw.strip()
+        if item.startswith("type "):
+            item = item[5:].strip()
+        if not item:
+            continue
+        name = re.split(r"\s+as\s+", item, maxsplit=1)[0].strip()
+        if IDENTIFIER.fullmatch(name):
+            names.append(name)
+    return names
+
+
+def _import_clause_symbols(clause: str) -> list[str]:
+    clause = clause.strip()
+    if clause.startswith("{"):
+        return _listed_imports(clause[1 : clause.rindex("}")])
+    if clause.startswith("*"):
+        return []
+    if "{" in clause:
+        before, _, rest = clause.partition("{")
+        symbols = []
+        default = before.strip().rstrip(",").strip()
+        if IDENTIFIER.fullmatch(default):
+            symbols.append("default")
+        symbols += _listed_imports(rest.rsplit("}", 1)[0])
+        return symbols
+    return ["default"] if IDENTIFIER.fullmatch(clause) else []
+
+
+def imported_symbols(text: str) -> list[tuple[str, list[str]]]:
+    """Local-module imports as (specifier, symbols required from that module)."""
+    found: list[tuple[str, list[str]]] = []
+    for pattern in (IMPORT_STATEMENT, REEXPORT_STATEMENT):
+        for match in pattern.finditer(text):
+            symbols = _import_clause_symbols(match.group("clause"))
+            if symbols:
+                found.append((match.group("specifier"), symbols))
+    return found
+
+
+def exported_symbols(text: str) -> set[str]:
+    """Names a module exports, for matching against imports of its base version."""
+    names = {match.group(1) for match in EXPORT_DECLARATION.finditer(text)}
+    if re.search(r"\bexport\s+default\b", text) or re.search(r"\bexport\s*=", text):
+        names.add("default")
+    for match in EXPORT_LIST.finditer(text):
+        for raw in match.group(1).split(","):
+            item = raw.strip()
+            if item.startswith("type "):
+                item = item[5:].strip()
+            if not item:
+                continue
+            parts = re.split(r"\s+as\s+", item, maxsplit=1)
+            exported = (parts[1] if len(parts) == 2 else parts[0]).strip()
+            if IDENTIFIER.fullmatch(exported):
+                names.add(exported)
+    names.update(re.findall(r"\bexports\.([A-Za-z_$][\w$]*)", text))
+    return names
+
+
+def _resolve_module(directory: str, specifier: str, base_paths: set[str]) -> str | None:
+    if specifier.startswith("/"):
+        candidate = specifier.lstrip("/")
+    elif specifier.startswith("."):
+        candidate = posixpath.normpath(posixpath.join(directory, specifier))
+    else:
+        return None
+    if candidate.startswith("../") or candidate in ("..", "."):
+        return None
+    candidates = [candidate]
+    if not candidate.endswith(SOURCE_SUFFIXES):
+        for suffix in SOURCE_SUFFIXES:
+            candidates.append(candidate + suffix)
+        for suffix in SOURCE_SUFFIXES:
+            candidates.append(posixpath.join(candidate, "index" + suffix))
+    for path in candidates:
+        if path in base_paths:
+            return path
+    return None
+
+
+def _matching_modules(specifier: str, base_paths: set[str]) -> list[str]:
+    """Candidate base modules for a rerere postimage whose original path is not recorded."""
+    if not specifier.startswith("."):
+        return []
+    relative = specifier
+    while relative.startswith("./") or relative.startswith("../"):
+        relative = relative[2:] if relative.startswith("./") else relative[3:]
+    relative = posixpath.normpath(relative)
+    if relative in ("", ".") or relative.startswith(".."):
+        return []
+    for suffix in SOURCE_SUFFIXES:
+        if relative.endswith(suffix):
+            relative = relative[: -len(suffix)]
+            break
+    matches = []
+    for path in sorted(base_paths):
+        if not path.endswith(SOURCE_SUFFIXES):
+            continue
+        stem = path.rsplit(".", 1)[0]
+        if stem == relative or stem.endswith("/" + relative):
+            matches.append(path)
+        elif stem.endswith("/index") and (
+            stem[: -len("/index")] == relative
+            or stem[: -len("/index")].endswith("/" + relative)
+        ):
+            matches.append(path)
+    return matches
+
+
+def check_symbols(repo: Path, plan: dict, rr_cache: Path | None) -> None:
+    """Fail before assembly when carried code or a cached resolution imports a symbol the base
+    no longer exports."""
+    base = plan["base"]
+    base_paths = {
+        path
+        for path in out(repo, "ls-tree", "-r", "--name-only", base).splitlines()
+        if path
+    }
+    exports_cache: dict[str, set[str]] = {}
+
+    def exports_of(path: str) -> set[str]:
+        if path not in exports_cache:
+            exports_cache[path] = exported_symbols(
+                git(repo, "show", f"{base}:{path}").stdout
+            )
+        return exports_cache[path]
+
+    for entry in plan.get("branches", []):
+        name, sha = entry["name"], entry["sha"]
+        if (
+            git(repo, "merge-base", "--is-ancestor", sha, base, check=False).returncode
+            == 0
+        ):
+            continue
+        proc = git(
+            repo,
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMR",
+            "-z",
+            base,
+            sha,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssemblyError(
+                f"cannot inspect {name} at {sha} before assembly: {failure_text(proc)}"
+            )
+        for file in proc.stdout.split("\0"):
+            if not file or not file.endswith(SOURCE_SUFFIXES):
+                continue
+            content = git(repo, "show", f"{sha}:{file}").stdout
+            for specifier, symbols in imported_symbols(content):
+                if not specifier.startswith((".", "/")):
+                    continue
+                module = _resolve_module(posixpath.dirname(file), specifier, base_paths)
+                if module is None:
+                    raise AssemblyError(
+                        f"branch {name} file {file} imports {symbols[0]} from {specifier!r}, "
+                        f"which is absent on base {base[:12]}"
+                    )
+                missing = [symbol for symbol in symbols if symbol not in exports_of(module)]
+                if missing:
+                    raise AssemblyError(
+                        f"branch {name} file {file} imports missing symbol {', '.join(missing)} "
+                        f"from {specifier!r} ({module} on base {base[:12]} does not export it)"
+                    )
+
+    if rr_cache is None or not rr_cache.is_dir():
+        return
+    for entry in sorted(rr_cache.iterdir()):
+        if not entry.is_dir():
+            continue
+        for postimage in sorted(entry.iterdir()):
+            if not postimage.name.startswith("postimage") or not postimage.is_file():
+                continue
+            try:
+                content = postimage.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for specifier, symbols in imported_symbols(content):
+                if not specifier.startswith((".", "/")):
+                    continue
+                module = _resolve_module("", specifier, base_paths)
+                modules = [module] if module else _matching_modules(specifier, base_paths)
+                if not modules:
+                    raise AssemblyError(
+                        f"rr-cache {entry.name}/{postimage.name} imports {symbols[0]} "
+                        f"from {specifier!r}, which is absent on base {base[:12]}"
+                    )
+                available: set[str] = set()
+                for candidate in modules:
+                    available |= exports_of(candidate)
+                missing = [symbol for symbol in symbols if symbol not in available]
+                if missing:
+                    raise AssemblyError(
+                        f"rr-cache {entry.name}/{postimage.name} imports missing symbol "
+                        f"{', '.join(missing)} from {specifier!r} (absent on base {base[:12]})"
+                    )
 
 def resolve_plan(repo: Path, base_branch: str, branches: list[str]) -> dict:
     proc = git(
@@ -329,6 +640,7 @@ def resolve_plan(repo: Path, base_branch: str, branches: list[str]) -> dict:
         "base": base,
         "branches": resolved,
         "generators": generator_manifest(repo),
+        "mergers": merger_manifest(repo),
     }
 
 
@@ -354,6 +666,10 @@ def unmerged(repo: Path) -> list[str]:
 def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
     manifest = plan.get("generators", "")
     generators = declared_generators(manifest)
+    mergers_text = plan.get("mergers", "")
+    mergers = declared_mergers(mergers_text)
+    driver_config = merger_config(mergers)
+    wire_mergers(repo, mergers)
     base = plan["base"]
     env = merge_env(repo, base)
     git(repo, "checkout", "--quiet", "--detach", base)
@@ -391,6 +707,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         message = f"fork: merge {name}"
         proc = git(
             repo,
+            *driver_config,
             "merge",
             "--no-ff",
             "--no-edit",
@@ -439,6 +756,7 @@ def assemble(repo: Path, plan: dict, *, keep_conflict: bool) -> dict:
         "branches": result_branches,
         "warnings": warnings,
         "generators": manifest,
+        "mergers": mergers_text,
     }
 
 
@@ -475,6 +793,7 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         plan = quarantine_policy().assembly_plan(
             repo, plan, args.upstream, pinned=bool(args.plan or args.base)
         )
+    check_symbols(repo, plan, Path(args.rr_cache) if args.rr_cache else None)
     result = assemble(repo, plan, keep_conflict=args.keep_conflict)
     text = json.dumps(result, indent=2)
     if args.out:
@@ -495,7 +814,9 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
-    result = quarantine_policy().sync(Path(args.repo), args.github_repo, args.mirror)
+    result = quarantine_policy().sync(
+        Path(args.repo), args.github_repo, args.mirror, args.upstream
+    )
     print(json.dumps(result))
     if result.get("action") == "deferred":
         print(
@@ -546,6 +867,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--repo", required=True)
     s.add_argument("--github-repo", required=True)
     s.add_argument("--mirror", required=True)
+    s.add_argument(
+        "--upstream",
+        default="",
+        help="upstream owner/repo for a repo that is not a GitHub fork (private mods); default: the fork parent",
+    )
     s.set_defaults(func=cmd_sync)
     args = parser.parse_args(argv)
     try:

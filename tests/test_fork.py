@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -473,6 +474,197 @@ class ForkGeneratorsTest(ForkAssembleTest):
         self.assertEqual(git(repo, "log", "-1", "--format=%s"), "fork: merge feat/b")
 
 
+class ForkGeneratedConflictTest(ForkGeneratorsTest):
+    """Two topics that rewrite the same generated file, or one file a merger owns."""
+
+    TOPICS = ("gen/x", "gen/y")
+    MERGE_BOTH = (
+        "sh -c 'cat \"$2\" \"$3\" | sort -u > \"$2.merged\" && mv \"$2.merged\" \"$2\"' merger"
+    )
+
+    def config(self, path: str, text: str) -> None:
+        exists = subprocess.run(
+            ["git", "-C", str(self.seed), "rev-parse", "--verify", "-q", "fork"],
+            check=False,
+            env=ENV,
+            capture_output=True,
+        )
+        if exists.returncode:
+            git(self.seed, "switch", "-q", "-c", "fork")
+        else:
+            git(self.seed, "switch", "-q", "fork")
+        commit(self.seed, {path: text}, f"declare {path}")
+        git(self.seed, "push", "-q", str(self.origin), "fork")
+        git(self.seed, "switch", "-q", "main")
+
+    def cut_topics(
+        self, base: dict[str, str], x: dict[str, str], y: dict[str, str]
+    ) -> None:
+        commit(self.seed, base, "upstream generated base")
+        for topic, files in zip(self.TOPICS, (x, y)):
+            git(self.seed, "switch", "-q", "-c", topic)
+            commit(self.seed, files, f"{topic} edits")
+            git(self.seed, "switch", "-q", "main")
+        git(self.seed, "push", "-q", str(self.origin), "main", *self.TOPICS)
+
+    def build(self, name: str, *extra: str) -> tuple[Path, int, dict, str]:
+        repo = self.clone(name)
+        code, report, stderr = self.generate(
+            repo, "--branches", str(self.topic_branches()), *extra
+        )
+        return repo, code, report, stderr
+
+    def topic_branches(self) -> Path:
+        path = self.tmp / "topic-branches"
+        path.write_text("\n".join(self.TOPICS) + "\n", encoding="utf-8")
+        return path
+
+    def cut_generated_topics(self, hand_written: bool = False) -> None:
+        base = {"generated.txt": "stale\n", "src-0.txt": "base\n"}
+        x = {"generated.txt": "from x\n", "src-x.txt": "x\n"}
+        y = {"generated.txt": "from y\n", "src-y.txt": "y\n"}
+        if hand_written:
+            base["hand.txt"] = "hand\n"
+            x["hand.txt"] = "hand x\n"
+            y["hand.txt"] = "hand y\n"
+        self.cut_topics(base, x, y)
+        self.config(
+            ".fork/generators",
+            ".\tcat src-*.txt > generated.txt\tgenerated.txt\n",
+        )
+
+    def cut_model_topics(self) -> None:
+        self.cut_topics(
+            {"models.txt": "k1\nk2\nk3\n", ".gitattributes": "models.txt binary merge\n"},
+            {"models.txt": "k1\nx\nk3\n"},
+            {"models.txt": "k1\ny\nk3\n"},
+        )
+
+    def test_generator_output_conflict_without_merger_is_reported(self) -> None:
+        self.cut_generated_topics()
+        repo, code, report, _ = self.build("generator-output-conflict")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["status"], "conflict")
+        self.assertEqual(
+            (report["branch"], report["files"]), ("gen/y", ["generated.txt"])
+        )
+        self.assertIn("generated.txt", report["hint"])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_generator_output_conflict_in_mixed_conflict_lists_every_file(
+        self,
+    ) -> None:
+        self.cut_generated_topics(hand_written=True)
+        repo, code, report, _ = self.build("generator-output-mixed")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(
+            (report["branch"], sorted(report["files"])),
+            ("gen/y", ["generated.txt", "hand.txt"]),
+        )
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_merger_keeping_current_side_lets_generator_rewrite_output(self) -> None:
+        self.cut_generated_topics()
+        self.config(".fork/mergers", "generated.txt\ttrue\n")
+        repo, code, report, stderr = self.build("generator-output-kept")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual((repo / "generated.txt").read_text(), "base\nx\ny\n")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertEqual(
+            git(repo, "log", "-2", "--format=%s").splitlines(),
+            ["chore(fork): regenerate generated artifacts", "fork: merge gen/y"],
+        )
+
+    def test_merger_command_merges_declared_path(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"# models\nmodels.txt\t{self.MERGE_BOTH}\n")
+        repo, code, report, stderr = self.build("merger")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual((repo / "models.txt").read_text(), "k1\nk3\nx\ny\n")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_merger_wiring_preserves_attributes_and_is_idempotent(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        repo = self.clone("merger-wiring")
+        attributes = repo / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("*.keep -text\n", encoding="utf-8")
+        branches = self.topic_branches()
+        for _ in range(2):
+            code, _, stderr = self.generate(repo, "--branches", str(branches))
+            self.assertEqual(code, 0, stderr)
+        text = attributes.read_text(encoding="utf-8")
+        self.assertIn("*.keep -text\n", text)
+        self.assertEqual(text.count("merge=fork-merger-"), 1)
+
+    def test_merger_failure_reports_conflict(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        repo, code, report, _ = self.build("merger-fails")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["models.txt"]))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_saved_plan_pins_mergers_across_config_changes(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        _, code, planned, stderr = self.build("plan-mergers")
+        self.assertEqual(code, 0, stderr)
+        saved = self.tmp / "mergers-plan.json"
+        saved.write_text(json.dumps(planned))
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        rebuilt, code, report, stderr = self.build("replay-mergers", "--plan", str(saved))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(report["head"], planned["head"])
+        self.assertEqual((rebuilt / "models.txt").read_text(), "k1\nk3\nx\ny\n")
+
+    def test_plan_without_mergers_key_means_no_mergers(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", f"models.txt\t{self.MERGE_BOTH}\n")
+        _, code, planned, _ = self.build("plan-no-key")
+        self.assertEqual(code, 0)
+        del planned["mergers"]
+        saved = self.tmp / "no-mergers-plan.json"
+        saved.write_text(json.dumps(planned))
+        _, code, report, _ = self.build("replay-no-key", "--plan", str(saved))
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual(report["files"], ["models.txt"])
+
+    def test_merger_failure_on_a_generator_output_is_a_conflict(self) -> None:
+        self.cut_model_topics()
+        self.config(".fork/mergers", "models.txt\texit 1\n")
+        self.config(
+            ".fork/generators", ".\techo regenerated > models.txt\tmodels.txt\n"
+        )
+        repo, code, report, _ = self.build("merger-generated")
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual((report["branch"], report["files"]), ("gen/y", ["models.txt"]))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_malformed_mergers_line_is_refused(self) -> None:
+        self.cut_model_topics()
+        for record in [
+            "models.txt",
+            "\techo x",
+            "models.txt\t",
+            "/tmp/models.txt\techo x",
+            "../models.txt\techo x",
+            "parent/../models.txt\techo x",
+            ".git/config\techo x",
+            "models.txt\techo x\textra",
+            "*.txt\techo x",
+            "dir/\techo x",
+        ]:
+            with self.subTest(record=record):
+                self.config(".fork/mergers", "# comment\n" + record + "\n")
+                _, code, _, stderr = self.build(f"bad-mergers-{abs(hash(record))}")
+                self.assertEqual(code, fork.EXIT_USAGE)
+                self.assertIn(".fork/mergers:2", stderr)
+
+
 class PlannedBaseFetchTest(ForkAssembleTest):
     def test_replay_fetches_a_planned_base_the_mirror_clone_lacks(self) -> None:
         git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
@@ -697,6 +889,46 @@ class QuarantineTest(ForkAssembleTest):
             quarantine.sync(repo, "o/fork", "main")
         self.assertEqual(str(raised.exception), "HTTP 403: policy blocked")
 
+    def test_origin_fetch_is_authenticated_only_when_a_token_is_present(self) -> None:
+        with patch.dict(os.environ, {"GH_TOKEN": ""}):
+            self.assertEqual(quarantine.origin_auth(), [])
+        with patch.dict(os.environ, {"GH_TOKEN": "tok"}):
+            self.assertEqual(
+                quarantine.origin_auth(),
+                [
+                    "-c",
+                    ("http.https://github.com/.extraheader=AUTHORIZATION: basic "
+                    "eC1hY2Nlc3MtdG9rZW46dG9r"),
+                ],
+            )
+
+    def test_explicit_upstream_syncs_a_repo_with_no_fork_parent(self) -> None:
+        repo = self.clone("explicit-upstream")
+        base = git(repo, "rev-parse", "HEAD")
+        eligible = git(repo, "rev-parse", "origin/feat/a")
+        ref = "refs/heads/main"
+        git(self.origin, "update-ref", ref, base)
+
+        def answer(*args: str) -> str:
+            if args[:3] == ("api", "--method", "PATCH"):
+                git(self.origin, "update-ref", ref, eligible, base)
+                return ""
+            if args[1].endswith("/git/ref/heads/main"):
+                return base
+            self.fail(f"parent lookup must be skipped: {args}")
+
+        with (
+            patch.object(quarantine, "gh", side_effect=answer),
+            patch.object(
+                quarantine, "observe_upstream", return_value=(eligible, {})
+            ) as observed,
+            patch.object(quarantine, "eligible_commit", return_value=eligible),
+        ):
+            result = quarantine.sync(repo, "o/mod", "main", "example/upstream")
+        observed.assert_called_once_with(repo, "example/upstream")
+        self.assertEqual(result["action"], "fast_forward")
+        self.assertEqual(git(self.origin, "rev-parse", ref), eligible)
+
     def test_carry_cannot_import_quarantined_upstream(self) -> None:
         repo = self.clone("carry-age")
         base = git(repo, "rev-parse", "HEAD")
@@ -733,6 +965,134 @@ class QuarantineTest(ForkAssembleTest):
         self.assertEqual(git(repo, "rev-parse", "origin/main"), newer)
         # A backdated descendant cannot erase a recent ancestor's grace period.
         self.assertEqual(quarantine.eligible_commit(repo, newer, graph, cutoff), base)
+
+
+class ForkSymbolCheckTest(ForkAssembleTest):
+    def test_rr_cache_postimage_with_absent_symbol_is_refused_before_assembly(self) -> None:
+        git(self.seed, "switch", "-q", "main")
+        commit(
+            self.seed,
+            {
+                "lib.ts": "export const presentSymbol = 1;\n",
+                "mod.ts": 'export const value = "base";\n',
+            },
+            "add code",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "main")
+        branches = self.branches_file("feat/sym-b", "feat/sym-c")
+        git(self.seed, "switch", "-q", "-c", "feat/sym-b")
+        commit(self.seed, {"mod.ts": 'export const value = "b";\n'}, "b")
+        git(self.seed, "push", "-q", str(self.origin), "feat/sym-b")
+        git(self.seed, "switch", "-q", "main")
+        git(self.seed, "switch", "-q", "-c", "feat/sym-c")
+        commit(self.seed, {"mod.ts": 'export const value = "c";\n'}, "c")
+        git(self.seed, "push", "-q", str(self.origin), "feat/sym-c")
+        git(self.seed, "switch", "-q", "main")
+
+        work = self.clone("resolve-sym")
+        code, _ = self.assemble(
+            work, "--branches", str(branches), "--keep-conflict"
+        )
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        resolved = (
+            'import { presentSymbol } from "./lib";\n'
+            'export const value = "b" + presentSymbol;\n'
+        )
+        (work / "mod.ts").write_text(resolved, encoding="utf-8")
+        cache = self.tmp / "rr-cache"
+        self.assertEqual(
+            fork.main(["record", "--repo", str(work), "--rr-cache", str(cache)]), 0
+        )
+        self.assertTrue(list(cache.glob("*/postimage*")))
+
+        # Negative control: every symbol the postimage references exists on main.
+        ok = self.clone("replay-sym-ok")
+        code, replay = self.assemble(
+            ok, "--branches", str(branches), "--rr-cache", str(cache)
+        )
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(git(ok, "show", f"{replay['head']}:mod.ts"), resolved.strip())
+
+        bad_cache = self.tmp / "rr-cache-bad"
+        shutil.copytree(cache, bad_cache)
+        for postimage in bad_cache.glob("*/postimage*"):
+            postimage.write_text(
+                'import { presentSymbol, absentSymbol } from "./lib";\n'
+                "export const value = absentSymbol;\n",
+                encoding="utf-8",
+            )
+        bad = self.clone("replay-sym-bad")
+        head_before = git(bad, "rev-parse", "HEAD")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(bad),
+                    "--fetch",
+                    "--branches",
+                    str(branches),
+                    "--rr-cache",
+                    str(bad_cache),
+                ]
+            )
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("absentSymbol", stderr.getvalue())
+        self.assertEqual(git(bad, "rev-parse", "HEAD"), head_before)
+
+    def test_carried_branch_import_of_symbol_removed_on_main_is_refused(self) -> None:
+        git(self.seed, "switch", "-q", "main")
+        commit(
+            self.seed,
+            {"lib.ts": "export const removedSymbol = 1;\nexport const keptSymbol = 2;\n"},
+            "add lib",
+        )
+        git(self.seed, "switch", "-q", "-c", "feat/stale")
+        commit(
+            self.seed,
+            {
+                "use.ts": 'import { removedSymbol } from "./lib";\n'
+                "export const value = removedSymbol;\n"
+            },
+            "use removed",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "feat/stale")
+        git(self.seed, "switch", "-q", "main")
+        commit(self.seed, {"lib.ts": "export const keptSymbol = 2;\n"}, "remove symbol")
+        git(self.seed, "push", "-q", str(self.origin), "main")
+
+        stale = self.clone("stale-import")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = fork.main(
+                [
+                    "assemble",
+                    "--repo",
+                    str(stale),
+                    "--fetch",
+                    "--branches",
+                    str(self.branches_file("feat/stale")),
+                ]
+            )
+        self.assertEqual(code, fork.EXIT_USAGE)
+        self.assertIn("removedSymbol", stderr.getvalue())
+
+        git(self.seed, "switch", "-q", "-c", "feat/fresh")
+        commit(
+            self.seed,
+            {
+                "fresh.ts": 'import { keptSymbol } from "./lib";\n'
+                "export const value = keptSymbol;\n"
+            },
+            "use kept",
+        )
+        git(self.seed, "push", "-q", str(self.origin), "feat/fresh")
+        fresh = self.clone("fresh-import")
+        code, result = self.assemble(
+            fresh, "--branches", str(self.branches_file("feat/fresh"))
+        )
+        self.assertEqual(code, 0, result)
 
 
 if __name__ == "__main__":

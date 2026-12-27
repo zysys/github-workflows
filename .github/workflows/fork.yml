@@ -10,7 +10,8 @@ name: fork
 #   plan     merge main + each listed branch (rerere replays recorded resolutions)
 #            and record the merge. A conflict stops here: nothing is built.
 #   check    re-create that merge and run the fork's `check` command. It starts
-#            beside the builds; a red check publishes nothing.
+#            before the builds, so a red check schedules no build runner and
+#            publishes nothing.
 #   build    re-create the identical merge on each target runner, build, run
 #            `smoke` against the built binary, tar it.
 #   release  publish a PRERELEASE (mise never installs prereleases as `latest`).
@@ -32,6 +33,12 @@ on:
           so the merge rules never drift from the workflow that calls them.
         type: string
         required: true
+      upstream:
+        description: >-
+          Upstream owner/repo, for a repository that is not a GitHub fork (a private mod of a public
+          project). Empty reads the fork parent.
+        type: string
+        default: ""
       mirror:
         description: The fork's branch that mirrors upstream's default branch (fast-forwarded, never committed to).
         type: string
@@ -157,10 +164,11 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           MIRROR: ${{ inputs.mirror }}
+          UPSTREAM: ${{ inputs.upstream }}
           FORK_DEFER_WORKFLOW_CROSSING: "1"
         run: |
           set -euo pipefail
-          python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" \
+          python3 "$FORK_SCRIPT" sync --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" --upstream "$UPSTREAM" \
             | tee sync-result.json
       - name: Record a deferred workflow-crossing fast-forward
         id: deferred
@@ -233,11 +241,12 @@ jobs:
           FORCE: ${{ inputs.force }}
           MIRROR: ${{ inputs.mirror }}
           BASE: ${{ inputs.base }}
+          UPSTREAM: ${{ inputs.upstream }}
         run: |
           set -euo pipefail
           branches=config/.fork/branches
           [ -f "$branches" ] || : > "$branches"
-          upstream="$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')"
+          upstream="${UPSTREAM:-$(gh api "repos/$GH_REPO" --jq '.parent.full_name // empty')}"
           [ -n "$upstream" ] || { echo "::error::No upstream: refusing unverified assembly"; exit 1; }
           base_args=()
           [ -z "$BASE" ] || base_args=(--base "$BASE")
@@ -305,6 +314,7 @@ jobs:
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --plan plan.json --rr-cache config/.fork/rr-cache --out rebuilt.json > /dev/null
@@ -330,7 +340,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: plan
+    needs: [plan, check]
     if: needs.plan.outputs.skip != 'true'
     strategy:
       fail-fast: true
@@ -368,6 +378,7 @@ jobs:
       - name: Re-create the planned merge
         env:
           HEAD_SHA: ${{ needs.plan.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --plan plan.json --rr-cache config/.fork/rr-cache --out rebuilt.json > /dev/null
@@ -486,6 +497,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # mise verifies the release's artifact attestations through the API (403 without this).
+      attestations: read
     steps:
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:

@@ -139,7 +139,7 @@ Builds and ships a customized fork of someone else's CLI, in any language, so `m
 - The default branch `fork` holds only this caller, `.fork/branches` (the topic branches to carry, in merge order), optional `.fork/generators`, and `.fork/rr-cache` (recorded conflict resolutions, replayed with `git rerere`).
 - Each customization is a topic branch cut from the mirror, so it is also a clean upstream pull request.
 
-A run fast-forwards the mirror, merges the mirror plus every listed branch (`scripts/fork.py assemble`, deterministic), then runs `check` on that merged tree beside each target build, publishes a **prerelease**, installs that exact tag with `mise` on each target and runs `smoke`, then promotes it to latest. A conflict, a red check or a failed install stops the run before machines see anything: `mise` never installs a prerelease as `latest`. A run whose merge equals the latest release's `build_commit:` is skipped unless `force` is set.
+A run fast-forwards the mirror, merges the mirror plus every listed branch (`scripts/fork.py assemble`, deterministic), then runs `check` on that merged tree before any target build starts, publishes a **prerelease**, installs that exact tag with `mise` on each target and runs `smoke`, then promotes it to latest. A conflict, a red check or a failed install stops the run before machines see anything: `mise` never installs a prerelease as `latest`. A run whose merge equals the latest release's `build_commit:` is skipped unless `force` is set.
 
 The local `fork` tool (`~/.omp/agent/tools/fork`) writes the caller, lands topic branches, records conflict resolutions and fast-forwards every mirror daily.
 
@@ -176,6 +176,36 @@ declared and the assembled root contains `bun.lock`, the assembler runs
 `bun install --frozen-lockfile --ignore-scripts` once before the first generator.
 Lifecycle scripts stay disabled so a prepare-time generated-artifact check cannot
 run before regeneration. Other ecosystems keep their existing command setup.
+
+A path listed in `.fork/generators` gets no conflict handling unless
+`.fork/mergers` names it: when a topic conflicts in a declared generator output,
+the build stops and reports that path like any other conflict. Generated
+outputs are not assumed to be regenerable, since a declared output can be a
+hand-written file that a formatter rewrites. To let a fully regenerated output
+never conflict, declare a merger for it that keeps the current side, for
+example the command `true`; the generator then rewrites the file after the last
+merge, as usual.
+#### Per-path mergers
+
+Optional `.fork/mergers` on the config branch (read from `origin/fork` and
+captured in `plan.json` as `mergers`, like generators) declares a merge command
+for a file that git cannot merge by itself. Records are tab-separated, with
+`#` comment lines and blank lines ignored:
+
+```text
+path<TAB>shell command
+```
+
+When a topic merge needs a three-way content merge of `path`, the assembler runs
+the command from the repository root with three appended arguments: the base,
+current and incoming files (git's `%O %A %B`). The command writes the merged
+result to the current file and exits 0; a non-zero exit is an ordinary conflict
+on that path, including when the path is also a generator output. The
+command runs in a clone with no dependencies installed, so it must run without
+an install step. Paths follow the generator path rules and may not contain
+whitespace or glob characters; one merger per path. The assembler wires mergers
+as merge drivers through the clone's `info/attributes`, which outranks the
+tree's `.gitattributes`.
 
 For oh-my-pi, the example declaration is (the separators below are tabs):
 
