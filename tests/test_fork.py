@@ -146,6 +146,39 @@ class ForkAssembleTest(unittest.TestCase):
         self.assertEqual((result["branch"], result["files"]), ("feat/c", ["app.txt"]))
         self.assertEqual(git(repo, "status", "--porcelain"), "")
 
+    def test_conflict_appends_conflicting_paths_to_job_summary(self) -> None:
+        summary = self.tmp / "summary.md"
+        repo = self.clone("conflict-summary")
+        code, result = self.assemble(
+            repo,
+            "--branches",
+            str(self.branches_file("feat/b", "feat/c")),
+            "--summary",
+            str(summary),
+        )
+        self.assertEqual(code, fork.EXIT_CONFLICT)
+        self.assertEqual((result["branch"], result["files"]), ("feat/c", ["app.txt"]))
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("### Merge failed: assembly conflict", text)
+        self.assertIn("- `app.txt`", text)
+        self.assertIn("feat/c", text)
+
+    def test_green_assembly_adds_no_conflict_section(self) -> None:
+        summary = self.tmp / "green-summary.md"
+        repo = self.clone("green-summary")
+        code, result = self.assemble(
+            repo,
+            "--branches",
+            str(self.branches_file("feat/a", "feat/b")),
+            "--summary",
+            str(summary),
+        )
+        self.assertEqual(code, 0, result)
+        self.assertFalse(
+            summary.exists()
+            and "assembly conflict" in summary.read_text(encoding="utf-8")
+        )
+
     def test_recorded_resolution_replays_on_a_fresh_clone(self) -> None:
         branches = self.branches_file("feat/b", "feat/c")
         cache = self.tmp / "rr-cache"
@@ -478,7 +511,7 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
 
     TOPICS = ("gen/x", "gen/y")
     MERGE_BOTH = (
-        "sh -c 'cat \"$2\" \"$3\" | sort -u > \"$2.merged\" && mv \"$2.merged\" \"$2\"' merger"
+        'sh -c \'cat "$2" "$3" | sort -u > "$2.merged" && mv "$2.merged" "$2"\' merger'
     )
 
     def config(self, path: str, text: str) -> None:
@@ -534,7 +567,10 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
 
     def cut_model_topics(self) -> None:
         self.cut_topics(
-            {"models.txt": "k1\nk2\nk3\n", ".gitattributes": "models.txt binary merge\n"},
+            {
+                "models.txt": "k1\nk2\nk3\n",
+                ".gitattributes": "models.txt binary merge\n",
+            },
             {"models.txt": "k1\nx\nk3\n"},
             {"models.txt": "k1\ny\nk3\n"},
         )
@@ -615,7 +651,9 @@ class ForkGeneratedConflictTest(ForkGeneratorsTest):
         saved = self.tmp / "mergers-plan.json"
         saved.write_text(json.dumps(planned))
         self.config(".fork/mergers", "models.txt\texit 1\n")
-        rebuilt, code, report, stderr = self.build("replay-mergers", "--plan", str(saved))
+        rebuilt, code, report, stderr = self.build(
+            "replay-mergers", "--plan", str(saved)
+        )
         self.assertEqual(code, 0, stderr)
         self.assertEqual(report["head"], planned["head"])
         self.assertEqual((rebuilt / "models.txt").read_text(), "k1\nk3\nx\ny\n")
@@ -896,8 +934,10 @@ class QuarantineTest(ForkAssembleTest):
                 quarantine.origin_auth(),
                 [
                     "-c",
-                    ("http.https://github.com/.extraheader=AUTHORIZATION: basic "
-                    "eC1hY2Nlc3MtdG9rZW46dG9r"),
+                    (
+                        "http.https://github.com/.extraheader=AUTHORIZATION: basic "
+                        "eC1hY2Nlc3MtdG9rZW46dG9r"
+                    ),
                 ],
             )
 
@@ -964,6 +1004,124 @@ class QuarantineTest(ForkAssembleTest):
         self.assertEqual(git(repo, "rev-parse", "origin/main"), newer)
         # A backdated descendant cannot erase a recent ancestor's grace period.
         self.assertEqual(quarantine.eligible_commit(repo, newer, graph, cutoff), base)
+
+    def test_preflight_stops_diverged_mirror_with_owner_decision(self) -> None:
+        repo = self.clone("diverged")
+        base = git(repo, "rev-parse", "HEAD")
+        git(self.seed, "switch", "-q", "main")
+        mirror_only = commit(
+            self.seed, {"mirror-only.txt": "x\n"}, "landed straight on mirror"
+        )
+        git(self.seed, "push", "-q", str(self.origin), "main")
+        git(self.seed, "checkout", "-q", "--detach", base)
+        upstream_tip = commit(self.seed, {"upstream.txt": "y\n"}, "upstream move")
+        git(self.seed, "branch", "-f", "upstream-tip", upstream_tip)
+        git(
+            repo,
+            "fetch",
+            "-q",
+            str(self.seed),
+            "+refs/heads/upstream-tip:refs/remotes/seed/upstream-tip",
+        )
+        decision_path = self.tmp / "decision.json"
+        summary = self.tmp / "preflight-summary.md"
+        stderr = io.StringIO()
+        with (
+            patch.object(quarantine, "observe_tip", return_value=upstream_tip),
+            patch.object(quarantine, "gh", return_value=mirror_only),
+            patch.object(quarantine, "origin_auth", return_value=[]),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = fork.main(
+                [
+                    "preflight",
+                    "--repo",
+                    str(repo),
+                    "--github-repo",
+                    "o/fork",
+                    "--mirror",
+                    "main",
+                    "--upstream",
+                    "example/upstream",
+                    "--out",
+                    str(decision_path),
+                    "--summary",
+                    str(summary),
+                ]
+            )
+        self.assertEqual(code, fork.EXIT_DECISION)
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+        self.assertEqual(decision["decision"], "reconcile-mirror")
+        self.assertEqual((decision["ahead"], decision["behind"]), (1, 1))
+        self.assertEqual(
+            [commit["sha"] for commit in decision["mirrorOnly"]], [mirror_only]
+        )
+        self.assertEqual(
+            [option["id"] for option in decision["options"]],
+            ["preserve-and-reset", "skip-mirror-sync"],
+        )
+        self.assertIn("owner decision required", stderr.getvalue())
+        self.assertIn(mirror_only[:12], stderr.getvalue())
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("### Mirror diverged: owner decision required", text)
+        self.assertIn("**1 ahead, 1 behind**", text)
+        self.assertIn("preserve-and-reset", text)
+        self.assertIn("skip-mirror-sync", text)
+
+    def test_preflight_proceeds_when_mirror_is_equal_or_behind(self) -> None:
+        repo = self.clone("behind")
+        base = git(repo, "rev-parse", "HEAD")
+        behind_tip = git(repo, "rev-parse", "origin/feat/a")
+        for upstream_tip, mirror_head in (
+            (base, base),
+            (behind_tip, base),
+        ):
+            with self.subTest(upstream_tip=upstream_tip, mirror_head=mirror_head):
+                with (
+                    patch.object(quarantine, "observe_tip", return_value=upstream_tip),
+                    patch.object(quarantine, "gh", return_value=mirror_head),
+                    patch.object(quarantine, "origin_auth", return_value=[]),
+                ):
+                    result = quarantine.preflight(
+                        repo, "o/fork", "main", "example/upstream"
+                    )
+                self.assertEqual(result["decision"], "proceed")
+                self.assertEqual(result["mirrorHead"], mirror_head)
+                self.assertEqual(result["upstreamHead"], upstream_tip)
+
+    def test_sync_raises_structured_reconciliation_for_diverged_mirror(self) -> None:
+        repo = self.clone("sync-diverged")
+        base = git(repo, "rev-parse", "HEAD")
+        git(self.seed, "switch", "-q", "main")
+        mirror_only = commit(
+            self.seed, {"mirror-only.txt": "x\n"}, "landed straight on mirror"
+        )
+        git(self.seed, "push", "-q", str(self.origin), "main")
+        git(self.seed, "checkout", "-q", "--detach", base)
+        upstream_tip = commit(self.seed, {"upstream.txt": "y\n"}, "upstream move")
+        git(
+            repo,
+            "fetch",
+            "-q",
+            str(self.seed),
+            f"{upstream_tip}:refs/fork-test/upstream-tip",
+        )
+        with (
+            patch.object(
+                quarantine, "observe_upstream", return_value=(upstream_tip, {})
+            ),
+            patch.object(quarantine, "eligible_commit", return_value=upstream_tip),
+            patch.object(quarantine, "gh", return_value=mirror_only),
+            patch.object(quarantine, "origin_auth", return_value=[]),
+            self.assertRaises(quarantine.ReconciliationRequired) as raised,
+        ):
+            quarantine.sync(repo, "o/fork", "main", "example/upstream")
+        self.assertEqual(raised.exception.decision["decision"], "reconcile-mirror")
+        self.assertIn("owner decision required", str(raised.exception))
+        self.assertEqual(
+            raised.exception.decision["options"][0]["id"], "preserve-and-reset"
+        )
 
 
 if __name__ == "__main__":

@@ -159,6 +159,16 @@ jobs:
           path: work
           fetch-depth: 0
           persist-credentials: false
+      - name: Mirror divergence preflight
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          MIRROR: ${{ inputs.mirror }}
+          UPSTREAM: ${{ inputs.upstream }}
+        run: |
+          set -euo pipefail
+          python3 "$FORK_SCRIPT" preflight --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" --upstream "$UPSTREAM" \
+            --out sync-decision.json --summary "$GITHUB_STEP_SUMMARY"
       - name: Fast-forward only to eligible upstream
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
@@ -251,7 +261,8 @@ jobs:
           base_args=()
           [ -z "$BASE" ] || base_args=(--base "$BASE")
           python3 "$FORK_SCRIPT" assemble --repo work --fetch --base-branch "$MIRROR" --branches "$branches" \
-            --rr-cache config/.fork/rr-cache --upstream "$upstream" "${base_args[@]}" --out plan.json
+            --rr-cache config/.fork/rr-cache --upstream "$upstream" "${base_args[@]}" --out plan.json \
+            --summary "$GITHUB_STEP_SUMMARY"
           base="$(jq -r .base plan.json)"
           head="$(jq -r .head plan.json)"
           tag="build-$(date -u +%Y%m%d%H%M%S)-${base:0:7}-${head:0:7}"
