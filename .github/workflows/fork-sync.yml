@@ -72,6 +72,15 @@ jobs:
           path: work
           fetch-depth: 0
           persist-credentials: false
+      - name: Mirror divergence preflight
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          MIRROR: ${{ inputs.mirror }}
+        run: |
+          set -euo pipefail
+          python3 "$FORK_SCRIPT" preflight --repo work --github-repo "$GH_REPO" --mirror "$MIRROR" \
+            --out sync-decision.json --summary "$GITHUB_STEP_SUMMARY"
       - name: Fast-forward only to eligible upstream
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.FORK_SYNC_TOKEN || github.token }}

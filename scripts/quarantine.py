@@ -13,6 +13,14 @@ class AssemblyError(RuntimeError):
     pass
 
 
+class ReconciliationRequired(AssemblyError):
+    """The mirror holds commits upstream lacks; reconciling it needs an owner decision."""
+
+    def __init__(self, message: str, decision: dict):
+        super().__init__(message)
+        self.decision = decision
+
+
 def failure_text(proc: subprocess.CompletedProcess[str]) -> str:
     return " | ".join(
         stream.strip() for stream in (proc.stderr, proc.stdout) if stream.strip()
@@ -179,6 +187,119 @@ def assembly_plan(repo: Path, plan: dict, upstream: str, *, pinned: bool) -> dic
     return plan
 
 
+def mirror_divergence(
+    repo: Path, github_repo: str, mirror: str, upstream: str, tip: str, current: str
+) -> dict:
+    """The owner decision for a mirror branch that holds commits upstream lacks.
+
+    A fast-forward-only mirror cannot heal its own divergence: every sync retries the
+    same refusal until an owner either preserves those commits on a topic branch and
+    resets the mirror, or reconciles the mirror by hand.
+    """
+    counts = out(repo, "rev-list", "--left-right", "--count", f"{tip}...{current}").split()
+    behind, ahead = (int(value) for value in counts) if len(counts) == 2 else (0, 0)
+    mirror_only: list[dict[str, str]] = []
+    for line in out(
+        repo, "rev-list", "--reverse", "--format=%H %s", f"{tip}..{current}"
+    ).splitlines():
+        sha, _, subject = line.partition(" ")
+        if sha:
+            mirror_only.append({"sha": sha, "subject": subject})
+    name = github_repo.split("/")[-1]
+    return {
+        "decision": "reconcile-mirror",
+        "repo": github_repo,
+        "mirror": mirror,
+        "upstream": upstream,
+        "mirrorHead": current,
+        "upstreamHead": tip,
+        "ahead": ahead,
+        "behind": behind,
+        "mirrorOnly": mirror_only,
+        "options": [
+            {
+                "id": "preserve-and-reset",
+                "description": (
+                    f"preserve the mirror-only commits on a topic branch and reset {mirror} "
+                    f"to upstream (`fork sync {name}` does both); then re-run this workflow"
+                ),
+            },
+            {
+                "id": "skip-mirror-sync",
+                "description": (
+                    f"leave {mirror} as it is and reconcile it by hand before the next release run"
+                ),
+            },
+        ],
+    }
+
+
+def reconciliation_message(decision: dict) -> str:
+    commits = ", ".join(entry["sha"][:12] for entry in decision["mirrorOnly"]) or "none"
+    name = decision["repo"].split("/")[-1]
+    return (
+        f"mirror {decision['mirror']} diverged from upstream {decision['upstream']}: "
+        f"{decision['ahead']} ahead, {decision['behind']} behind "
+        f"(mirror-only commits: {commits}); owner decision required: preserve the mirror-only "
+        f"commits on a topic branch and reset the mirror (`fork sync {name}`), or reconcile it "
+        "by hand; stopped before assembly because a fast-forward-only sync cannot self-heal"
+    )
+
+
+def observe_tip(repo: Path, upstream: str) -> str:
+    """Fetch upstream's default branch and return its tip commit."""
+    branch = gh("api", f"repos/{upstream}", "--jq", ".default_branch")
+    git(
+        repo,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        f"https://github.com/{upstream}.git",
+        f"+refs/heads/{branch}:refs/fork-upstream/{branch}",
+    )
+    return out(repo, "rev-parse", f"refs/fork-upstream/{branch}")
+
+
+def preflight(repo: Path, github_repo: str, mirror: str, upstream: str = "") -> dict:
+    """Compare the mirror with upstream before any sync or assembly.
+
+    Returns a proceed decision when the mirror is equal to or strictly behind upstream and
+    a structured reconciliation decision when it holds commits upstream lacks. The preflight
+    never rewrites the mirror: a divergence is the owner's decision, not another retry.
+    """
+    parent = upstream or gh(
+        "api", f"repos/{github_repo}", "--jq", ".parent.full_name // empty"
+    )
+    if not parent:
+        raise AssemblyError("no upstream parent; refusing unverified sync")
+    tip = observe_tip(repo, parent)
+    current = gh(
+        "api", f"repos/{github_repo}/git/ref/heads/{mirror}", "--jq", ".object.sha"
+    )
+    git(
+        repo,
+        *origin_auth(),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "origin",
+        f"refs/heads/{mirror}",
+    )
+    if (
+        git(repo, "merge-base", "--is-ancestor", current, tip, check=False).returncode
+        != 0
+    ):
+        return mirror_divergence(repo, github_repo, mirror, parent, tip, current)
+    return {
+        "decision": "proceed",
+        "repo": github_repo,
+        "mirror": mirror,
+        "upstream": parent,
+        "mirrorHead": current,
+        "upstreamHead": tip,
+    }
+
+
 def sync(repo: Path, github_repo: str, mirror: str, upstream: str = "") -> dict:
     parent = upstream or gh(
         "api", f"repos/{github_repo}", "--jq", ".parent.full_name // empty"
@@ -203,7 +324,8 @@ def sync(repo: Path, github_repo: str, mirror: str, upstream: str = "") -> dict:
         git(repo, "merge-base", "--is-ancestor", current, tip, check=False).returncode
         != 0
     ):
-        raise AssemblyError("mirror diverged from upstream; refusing sync and assembly")
+        decision = mirror_divergence(repo, github_repo, mirror, parent, tip, current)
+        raise ReconciliationRequired(reconciliation_message(decision), decision)
     action = sync_action(repo, current, eligible)
     if action == "fast_forward":
         try:

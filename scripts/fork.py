@@ -32,6 +32,7 @@ from pathlib import Path
 
 IDENTITY = ("fork-assemble", "fork-assemble@users.noreply.github.com")
 EXIT_CONFLICT = 3
+EXIT_DECISION = 4
 GENERATORS_PATH = ".fork/generators"
 MERGERS_PATH = ".fork/mergers"
 MERGER_ATTRIBUTES_BEGIN = "# fork-assemble mergers: begin"
@@ -87,6 +88,14 @@ def failure_text(proc: subprocess.CompletedProcess[str]) -> str:
 
 def out(repo: Path, *args: str) -> str:
     return git(repo, *args).stdout.strip()
+
+
+def append_summary(path: str | None, lines: list[str]) -> None:
+    """Append one markdown section to a GitHub Actions job summary file, when one is named."""
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join([*lines, ""]))
 
 
 def read_branch_list(path: Path) -> list[str]:
@@ -581,6 +590,17 @@ def cmd_assemble(args: argparse.Namespace) -> int:
     for warning in result.get("warnings", []):
         print(f"::warning title=fork branch::{warning}", file=sys.stderr)
     if result["status"] == "conflict":
+        files = result.get("files") or []
+        lines = [
+            "### Merge failed: assembly conflict",
+            "",
+            f"`{result.get('branch', 'unknown')}` conflicts with the mirror or an earlier branch in:",
+            "",
+            *[f"- `{path}`" for path in files],
+        ]
+        if result.get("hint"):
+            lines.extend(["", result["hint"]])
+        append_summary(args.summary, lines)
         print(f"::error title=Assembly conflict::{result['hint']}", file=sys.stderr)
         return EXIT_CONFLICT
     return 0
@@ -589,6 +609,52 @@ def cmd_assemble(args: argparse.Namespace) -> int:
 def cmd_record(args: argparse.Namespace) -> int:
     copied = record_rr_cache(Path(args.repo).resolve(), Path(args.rr_cache))
     print(json.dumps({"recorded": copied}))
+    return 0
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    policy = quarantine_policy()
+    result = policy.preflight(
+        Path(args.repo), args.github_repo, args.mirror, args.upstream
+    )
+    text = json.dumps(result, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    print(text)
+    if result["decision"] == "reconcile-mirror":
+        lines = [
+            "### Mirror diverged: owner decision required",
+            "",
+            f"`{result['mirror']}` in `{result['repo']}` diverged from upstream "
+            f"`{result['upstream']}`: **{result['ahead']} ahead, {result['behind']} behind**.",
+            "",
+            f"- mirror `{result['mirrorHead']}`",
+            f"- upstream `{result['upstreamHead']}`",
+        ]
+        if result["mirrorOnly"]:
+            lines.extend(
+                [
+                    "",
+                    "Mirror-only commits:",
+                    *[
+                        f"- `{entry['sha']}` {entry['subject']}"
+                        for entry in result["mirrorOnly"]
+                    ],
+                ]
+            )
+        lines.extend(["", "**Decision** (pick one):"])
+        for option in result["options"]:
+            lines.append(f"- `{option['id']}`: {option['description']}")
+        lines.extend(
+            ["", "Stopped before assembly; a fast-forward-only sync cannot self-heal."]
+        )
+        append_summary(args.summary, lines)
+        print(
+            "::error title=Mirror diverged — owner decision required::"
+            f"{policy.reconciliation_message(result)}",
+            file=sys.stderr,
+        )
+        return EXIT_DECISION
     return 0
 
 
@@ -635,6 +701,10 @@ def main(argv: list[str] | None = None) -> int:
         help="leave a conflicted merge in place to resolve",
     )
     a.add_argument("--out", help="also write the JSON result here")
+    a.add_argument(
+        "--summary",
+        help="append a conflict section to this job summary file (e.g. $GITHUB_STEP_SUMMARY)",
+    )
     a.set_defaults(func=cmd_assemble)
     r = sub.add_parser(
         "record", help="copy recorded resolutions into the committed rerere cache"
@@ -651,10 +721,34 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="upstream owner/repo for a repo that is not a GitHub fork (private mods); default: the fork parent",
     )
+    p = sub.add_parser(
+        "preflight", help="stop with an owner decision when the mirror diverged from upstream"
+    )
+    p.add_argument("--repo", required=True)
+    p.add_argument("--github-repo", required=True)
+    p.add_argument("--mirror", required=True)
+    p.add_argument(
+        "--upstream",
+        default="",
+        help="upstream owner/repo for a repo that is not a GitHub fork (private mods); default: the fork parent",
+    )
+    p.add_argument("--out", help="also write the JSON decision here")
+    p.add_argument(
+        "--summary",
+        help="append the divergence decision to this job summary file (e.g. $GITHUB_STEP_SUMMARY)",
+    )
+    p.set_defaults(func=cmd_preflight)
     s.set_defaults(func=cmd_sync)
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except quarantine_policy().ReconciliationRequired as exc:
+        print(json.dumps(exc.decision, indent=2))
+        print(
+            f"::error title=Mirror diverged — owner decision required::{exc}",
+            file=sys.stderr,
+        )
+        return EXIT_DECISION
     except (AssemblyError, quarantine_policy().AssemblyError) as exc:
         print(f"::error title=fork assemble::{exc}", file=sys.stderr)
         return EXIT_USAGE
