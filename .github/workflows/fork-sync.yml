@@ -26,9 +26,6 @@ on:
         type: string
         default: main
     secrets:
-      FORK_SYNC_APP_PRIVATE_KEY:
-        description: Optional private key for the workflows-capable sync App.
-        required: false
       FORK_SYNC_TOKEN:
         description: >-
           A credential able to write workflow files (Contents: write and Workflows: write): an App
@@ -61,9 +58,6 @@ jobs:
         with:
           app-id: ${{ env.FORK_SYNC_APP_ID }}
           private-key: ${{ secrets.FORK_SYNC_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-workflows: write
-          repositories: ${{ github.event.repository.name }}
       - name: Check out fork scripts
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
